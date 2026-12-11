@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">نبض الفلوجة</string>
+    <string name="title_activity_main">نبض الفلوجة</string>
+    <string name="package_name">com.drimad.nabdh</string>
+    <string name="custom_url_scheme">com.drimad.nabdh</string>
+</resources>

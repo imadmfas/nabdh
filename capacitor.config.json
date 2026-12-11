@@ -1,0 +1,17 @@
+{
+  "appId": "com.drimad.nabdh",
+  "appName": "نبض الفلوجة",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#f4f2f0"
+  },
+  "plugins": {
+    "FirebaseMessaging": {
+      "presentationOptions": [
+        "badge",
+        "sound",
+        "alert"
+      ]
+    }
+  }
+}

@@ -1,0 +1,87 @@
+rules_version = '2';
+
+// قواعد حماية «نبض الفلوجة»
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function phone(v) { return v is string && v.matches('^07[0-9]{9}$'); }
+    function bloodType(v) { return v in ['O-', 'O+', 'A-', 'A+', 'B-', 'B+', 'AB-', 'AB+']; }
+
+    // رموز الإشعارات لكل جهاز: لا يراها غير صاحبها (وخادم الإشعارات)
+    match /users/{userId} {
+      allow read, delete: if signedIn() && uid() == userId;
+      allow create, update: if signedIn() && uid() == userId
+        && request.resource.data.keys().hasOnly(['tokens', 'updatedAt'])
+        && request.resource.data.tokens.size() <= 10;
+    }
+
+    // المتبرعون: يراهم كل مستخدمي التطبيق، ولا يعدّل البطاقة إلا صاحبها
+    match /donors/{userId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && uid() == userId
+        && request.resource.data.keys().hasOnly(['type', 'name', 'phone', 'available', 'consent', 'updatedAt'])
+        && bloodType(request.resource.data.type)
+        && str(request.resource.data.name, 2, 40)
+        && phone(request.resource.data.phone)
+        && request.resource.data.available is bool
+        && request.resource.data.consent == true;
+      allow delete: if signedIn() && uid() == userId;
+    }
+
+    // طلبات الدم
+    match /requests/{rid} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['type', 'hospital', 'urgency', 'units', 'phone', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
+        && request.resource.data.ownerUid == uid()
+        && request.resource.data.status == 'open'
+        && request.resource.data.responders == {}
+        && request.resource.data.createdAt == request.time
+        && bloodType(request.resource.data.type)
+        && request.resource.data.hospital in ['general', 'women']
+        && request.resource.data.urgency in ['now', 'hour', 'hours', 'day', 'days']
+        && request.resource.data.units is int && request.resource.data.units >= 1 && request.resource.data.units <= 10
+        && phone(request.resource.data.phone)
+        && str(request.resource.data.note, 0, 80);
+
+      allow update: if signedIn() && (
+        // صاحب الطلب يغلقه: تم التوفير أو أُلغي
+        (
+          resource.data.ownerUid == uid()
+          && resource.data.status == 'open'
+          && request.resource.data.status in ['done', 'cancelled']
+          && request.resource.data.doneAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'doneAt'])
+        ) || (
+          // متبرع يعلن أنه في الطريق أو يلغي استجابته (يمسّ مدخله وحده)
+          resource.data.status == 'open'
+          && resource.data.ownerUid != uid()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['responders'])
+          && request.resource.data.responders.diff(resource.data.responders).affectedKeys().hasOnly([uid()])
+          && (
+            !(uid() in request.resource.data.responders)
+            || (
+              request.resource.data.responders.size() <= 30
+              && request.resource.data.responders[uid()].keys().hasOnly(['name', 'phone', 'type', 'at'])
+              && str(request.resource.data.responders[uid()].name, 2, 40)
+              && phone(request.resource.data.responders[uid()].phone)
+              && bloodType(request.resource.data.responders[uid()].type)
+              && request.resource.data.responders[uid()].at is int
+            )
+          )
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // سجل داخلي لخادم الإشعارات (منع الإزعاج)
+    match /limits/{userId} {
+      allow read, write: if false;
+    }
+  }
+}
