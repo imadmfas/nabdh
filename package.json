@@ -1,6 +1,6 @@
 {
   "name": "nabdh-fallujah",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "نبض الفلوجة — تبرع بالدم وطلبه في مستشفيات الفلوجة",
   "scripts": {
