@@ -30,7 +30,7 @@
 3. **قاعدة البيانات:** Firestore Database ← Create ← `europe-west3 (Frankfurt)` ← Production mode.
 4. **تطبيق الويب:** إعدادات المشروع ← Add app ← Web، وانسخ الإعدادات إلى `src/firebase-config.js`.
 5. **تطبيق أندرويد:** Add app ← Android، اسم الحزمة `com.drimad.nabdh`، ثم نزّل `google-services.json` وضعه في `android/app/` (لا حاجة لبصمات SHA لأن التطبيق لا يستعمل الدخول بجوجل).
-6. **الإشعارات (مجانًا):** خادم `nabdh-notify` على Cloudflare Workers من مجلد `worker/`، مع سر باسم `FIREBASE_SERVICE_ACCOUNT` يحمل ملف مفتاح حساب الخدمة (إعدادات المشروع ← Service accounts ← Generate new private key).
+6. **الإشعارات (مجانًا):** خادم `nabdh-notify` على Cloudflare Workers، يُنشر تلقائيًّا من مجلد `worker/` مع كل تحديث (Workers Builds مربوط بالمستودع)، ويحتاج سرًّا واحدًا باسم `FIREBASE_SERVICE_ACCOUNT` يحمل ملف مفتاح حساب الخدمة (إعدادات المشروع ← Service accounts ← Generate new private key).
 7. **أسرار غت هب:** `KEYSTORE_PASSWORD` لتوقيع التطبيق، و`FIREBASE_SERVICE_ACCOUNT` مع المتغير `FIREBASE_PROJECT_ID` لنشر قواعد الحماية تلقائيًّا.
 8. **نسخة الويب:** Settings ← Pages ← Source: GitHub Actions، ويمكن ربطها بـ `nabdh.murshiduk.com`.
 
