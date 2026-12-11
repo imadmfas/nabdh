@@ -308,3 +308,8 @@ a { color: var(--euph); }
 .other-box { background: #fbf8f7; border-radius: 18px; padding: 2px 12px 14px; margin-top: 10px; box-shadow: inset 0 0 0 1.5px #efe7e6; }
 select.input { appearance: none; -webkit-appearance: none; background-image: linear-gradient(45deg, transparent 50%, #888 50%), linear-gradient(135deg, #888 50%, transparent 50%); background-position: 18px 50%, 13px 50%; background-size: 5px 5px; background-repeat: no-repeat; }
 .gov-filter { margin-bottom: 14px; background-color: #fff; box-shadow: inset 0 0 0 1.5px var(--line); font-size: 15px; padding: 11px 14px; }
+
+/* أدوات المشرف */
+.admin-del { margin-top: 10px; width: 100%; border: 1.5px dashed #f0b9c1; background: #fff6f7; color: var(--red); border-radius: 12px; padding: 8px; font-family: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; }
+.admin-x { border: 0; background: #fff0f2; border-radius: 10px; width: 34px; height: 34px; cursor: pointer; flex: none; }
+.admin-box { background: #fff; border-radius: 18px; padding: 14px; margin-top: 18px; box-shadow: inset 0 0 0 1.5px #f0d6da; }

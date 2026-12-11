@@ -13,3 +13,6 @@ export const isConfigured = !firebaseConfig.apiKey.startsWith('PUT_');
 
 // خادم الإشعارات المجاني على Cloudflare Workers (مجلد worker/)
 export const notifyUrl = 'https://nabdh-notify.imad982.workers.dev';
+
+// حساب المشرف الوحيد الذي يستطيع حذف الطلبات (يُتحقق منه أيضًا في firestore.rules)
+export const adminEmail = 'imad982@gmail.com';

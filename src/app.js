@@ -4,13 +4,14 @@ import { FirebaseMessaging } from '@capacitor-firebase/messaging';
 import { initializeApp } from 'firebase/app';
 import {
   getAuth, initializeAuth, indexedDBLocalPersistence, signInAnonymously, onAuthStateChanged, connectAuthEmulator,
+  GoogleAuthProvider, signInWithPopup, signOut,
 } from 'firebase/auth';
 import {
   initializeFirestore, persistentLocalCache, persistentSingleTabManager, memoryLocalCache,
   doc, collection, setDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, limit, where,
   serverTimestamp, arrayUnion, deleteField, getCountFromServer, connectFirestoreEmulator, getDocs,
 } from 'firebase/firestore';
-import { firebaseConfig, isConfigured, notifyUrl } from './firebase-config.js';
+import { firebaseConfig, isConfigured, notifyUrl, adminEmail } from './firebase-config.js';
 import {
   TYPES, canGive, donorsFor, HOSPITALS, hospitalOf, GOVS, URGENCY, urgencyById, MAX_UNITS, EXPIRE_MS,
   cleanPhone, validPhone, intlPhone,
@@ -168,6 +169,8 @@ const S = {
   ready: false,
 };
 const uid = () => S.user?.uid;
+// المشرف: من دخل بحساب جوجل المعتمد في firebase-config.js (والقواعد تتحقق من ذلك على الخادم)
+const isAdmin = () => !!S.user?.email && S.user.email === adminEmail && S.user.emailVerified;
 const isOpen = (r) => r.status === 'open' && Date.now() - toDate(r.createdAt).getTime() < EXPIRE_MS;
 const openRequests = () => S.requests.filter(isOpen)
   .sort((a, b) => urgencyById(a.urgency).rank - urgencyById(b.urgency).rank || toDate(b.createdAt) - toDate(a.createdAt));
@@ -177,6 +180,8 @@ const iResponded = (r) => !!r.responders?.[uid()];
 
 // ───────────────────────── الدخول (تلقائي دون حساب) ─────────────────────────
 onAuthStateChanged(auth, (user) => {
+  // عند تبدّل الحساب (دخول المشرف أو خروجه) نعيد تحميل التطبيق ليرتبط كل شيء بالحساب الجديد
+  if (started && user && S.user && user.uid !== S.user.uid) { location.reload(); return; }
   S.user = user;
   if (!user) {
     renderSplash();
@@ -329,6 +334,37 @@ async function withdraw(r) {
   await updateDoc(doc(db, 'requests', r.id), { [`responders.${uid()}`]: deleteField() });
 }
 
+// ───── أدوات المشرف ─────
+async function adminLogin() {
+  if (native) { toast('دخول المشرف من نسخة الويب فقط', 'err'); return; }
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ login_hint: adminEmail, prompt: 'select_account' });
+  try {
+    const res = await signInWithPopup(auth, provider);
+    if (res.user.email !== adminEmail) { toast('هذا الحساب ليس حساب المشرف', 'err'); await signOut(auth); location.reload(); }
+  } catch (e) { console.error(e); toast('تعذّر الدخول بحساب جوجل', 'err'); }
+}
+
+async function adminLogout() {
+  await signOut(auth);
+  location.reload();
+}
+
+async function adminDelete(r) {
+  const h = hospitalOf(r);
+  if (!(await ask('حذف الطلب نهائيًّا', `طلب ${r.type} في ${h.name} (${h.place}). سيختفي من التطبيق عند الجميع.`, '🗑 حذف', true))) return;
+  try { await deleteDoc(doc(db, 'requests', r.id)); toast('حُذف الطلب'); } catch (e) { console.error(e); toast('تعذّر الحذف', 'err'); }
+}
+
+async function adminCleanup() {
+  const old = S.requests.filter((r) => !isOpen(r));
+  if (!old.length) { toast('لا توجد طلبات منتهية'); return; }
+  if (!(await ask('تنظيف الطلبات المنتهية', `سيُحذف ${num(old.length)} طلبًا: ما تم توفيره، وما أُلغي، وما مضى عليه أكثر من ثلاثة أيام.`, '🧹 حذف الكل', true))) return;
+  let n = 0;
+  for (const r of old) { try { await deleteDoc(doc(db, 'requests', r.id)); n++; } catch (e) { console.warn(e); } }
+  toast(`حُذف ${num(n)} طلبًا`, 'ok');
+}
+
 async function closeRequest(r, status) {
   const done = status === 'done';
   const ok = await ask(done ? 'تم توفير الدم؟' : 'إلغاء الطلب',
@@ -442,7 +478,7 @@ function requestsView(open) {
   if (S.gov) list = list.filter((r) => hospitalOf(r).gov === S.gov);
   if (S.filter === 'mine' && S.donor) list = open.filter((r) => canGive(S.donor.type, r.type));
   else if (TYPES.includes(S.filter)) list = open.filter((r) => r.type === S.filter);
-  const closed = S.requests.filter((r) => !isOpen(r)).slice(0, 10);
+  const closed = S.requests.filter((r) => !isOpen(r)).slice(0, isAdmin() ? 80 : 10);
   return `
     ${header('طلبات الدم', 'مرتّبة حسب الخطورة')}
     <section class="pad">
@@ -455,14 +491,14 @@ function requestsView(open) {
       </div>
       ${govsOpen.length > 1 || S.gov ? `<select class="input gov-filter" id="gov-filter"><option value="">📍 كل المحافظات</option>${GOVS.map((g) => `<option ${S.gov === g ? 'selected' : ''}>${g}</option>`).join('')}</select>` : ''}
       ${!S.ready ? skeleton() : list.length ? list.map((r) => requestCard(r, true)).join('') : emptyState('لا توجد طلبات هنا', 'جرّب فصيلة أخرى أو عُد لاحقًا.')}
-      ${closed.length ? `<div class="sec-h"><h3>طلبات انتهت</h3></div>${closed.map((r) => closedRow(r)).join('')}` : ''}
+      ${closed.length ? `<div class="sec-h"><h3>طلبات انتهت</h3>${isAdmin() ? '<button class="link danger" data-admin-clean>🧹 حذف المنتهية كلها</button>' : ''}</div>${closed.map((r) => closedRow(r)).join('')}` : ''}
     </section>`;
 }
 
 function closedRow(r) {
   const h = hospitalOf(r);
   const label = r.status === 'done' ? '✅ تم توفير الدم' : r.status === 'cancelled' ? 'أُلغي' : 'انتهت مدته';
-  return `<div class="closed">${bt(r.type)}<span class="grow">${esc(h.short)} · ${esc(h.gov)} · ${ago(r.createdAt)}</span><span class="muted small">${label}</span></div>`;
+  return `<div class="closed">${bt(r.type)}<span class="grow">${esc(h.short)} · ${esc(h.gov)} · ${ago(r.createdAt)}</span><span class="muted small">${label}</span>${isAdmin() ? `<button class="admin-x" data-admin-del="${r.id}" aria-label="حذف">🗑</button>` : ''}</div>`;
 }
 
 function requestCard(r, full = false) {
@@ -495,6 +531,7 @@ function requestCard(r, full = false) {
         <a class="btn icon" href="tel:${esc(r.phone)}" aria-label="اتصال">📞</a>
         <a class="btn icon wa" href="https://wa.me/${intlPhone(r.phone)}" target="_blank" rel="noopener" aria-label="واتساب">💬</a>
       </div>`}
+      ${isAdmin() ? `<button class="admin-del" data-admin-del="${r.id}">🗑 حذف الطلب (مشرف)</button>` : ''}
     </article>`;
 }
 
@@ -586,6 +623,9 @@ function meView() {
       : `<div class="empty">${dropSvg('drop soft')}<b>لم تسجّل متبرعًا بعد</b><p class="muted small">سجّل فصيلتك واسمك ورقمك مرة واحدة، ليجدك من يحتاج.</p><button class="btn primary" data-go="give">سجّل الآن</button></div>`}
       <div class="sec-h"><h3>طلباتي</h3></div>
       ${past.length ? past.map((r) => (isOpen(r) ? myRequestCard(r) : closedRow(r))).join('') : '<p class="muted small">لم تطلب دمًا من هذا الجهاز.</p>'}
+      ${isAdmin()
+        ? `<div class="admin-box"><b>🛡️ أنت المشرف</b><p class="small muted">يظهر لك زر الحذف تحت كل طلب في صفحة الطلبات، وزر لحذف الطلبات المنتهية كلها.</p><div class="row gap"><button class="btn ghost grow" data-tab="requests">إدارة الطلبات</button><button class="btn ghost grow" data-admin-out>خروج المشرف</button></div></div>`
+        : native ? '' : '<button class="link center wide tiny muted" data-admin-in>🛡️ دخول المشرف</button>'}
       <div class="links tiny"><a href="privacy.html">سياسة الخصوصية</a> · <a href="terms.html">شروط الاستخدام</a> · <a href="delete-account.html">حذف البيانات</a></div>
     </section>`;
 }
@@ -761,6 +801,10 @@ function bind() {
   $app.querySelectorAll('[data-done]').forEach((b) => { b.onclick = () => closeRequest(byId(b.dataset.done), 'done'); });
   $app.querySelectorAll('[data-cancel]').forEach((b) => { b.onclick = () => closeRequest(byId(b.dataset.cancel), 'cancelled'); });
   $app.querySelectorAll('[data-remove-donor]').forEach((b) => { b.onclick = removeDonor; });
+  $app.querySelectorAll('[data-admin-del]').forEach((b) => { b.onclick = () => adminDelete(byId(b.dataset.adminDel)); });
+  $app.querySelectorAll('[data-admin-clean]').forEach((b) => { b.onclick = adminCleanup; });
+  $app.querySelectorAll('[data-admin-in]').forEach((b) => { b.onclick = adminLogin; });
+  $app.querySelectorAll('[data-admin-out]').forEach((b) => { b.onclick = adminLogout; });
   const gf = $app.querySelector('#gov-filter');
   if (gf) gf.onchange = () => { S.gov = gf.value || null; render(); };
   const av = $app.querySelector('#avail');
