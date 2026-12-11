@@ -50,19 +50,45 @@ function toast(text, kind = '') {
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 400); }, 3400);
 }
 
+// ───── التنقل: زر الرجوع في المتصفح والهاتف ─────
+const sheetStack = [];
+let skipPop = 0;
+function pushNav(state) { try { history.pushState(state, ''); } catch (e) { /* لا شيء */ } }
+function go(tab, donorType = null) {
+  if (S.tab === tab && S.donorType === donorType) return;
+  S.tab = tab; S.donorType = donorType;
+  if (tab === 'donors' || tab === 'home') loadCounts();
+  if (tab !== 'home' || donorType) pushNav({ tab, donorType });
+  render(); window.scrollTo(0, 0);
+}
+window.addEventListener('popstate', (e) => {
+  if (skipPop) { skipPop--; return; }
+  const top = sheetStack[sheetStack.length - 1];
+  if (top) { top.close(true); return; }
+  const st = e.state || {};
+  S.tab = st.tab || 'home'; S.donorType = st.donorType || null;
+  if (S.donorType) openDonorType(S.donorType, false); else render();
+});
+
 function sheet(html, onMount, onClose) {
   const wrap = document.createElement('div');
   wrap.className = 'sheet-wrap';
-  wrap.innerHTML = `<div class="sheet" role="dialog"><div class="grip"></div>${html}</div>`;
+  wrap.innerHTML = `<div class="sheet" role="dialog"><div class="grip"></div><button class="x" data-close aria-label="إغلاق">✕</button>${html}</div>`;
   document.body.appendChild(wrap);
   requestAnimationFrame(() => wrap.classList.add('open'));
   let closed = false;
-  const close = () => {
+  pushNav({ sheet: true });
+  const entry = { close: null };
+  sheetStack.push(entry);
+  const close = (fromBack = false) => {
     if (closed) return; closed = true;
+    sheetStack.splice(sheetStack.indexOf(entry), 1);
+    if (!fromBack) { skipPop++; history.back(); }
     wrap.classList.remove('open'); setTimeout(() => wrap.remove(), 250); onClose?.();
   };
+  entry.close = close;
   wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.closest('[data-close]')) close(); });
-  onMount?.(wrap.querySelector('.sheet'), close);
+  onMount?.(wrap.querySelector('.sheet'), () => close());
   return close;
 }
 
@@ -229,7 +255,7 @@ async function setupPush() {
     FirebaseMessaging.addListener('tokenReceived', ({ token: t }) => saveToken(t));
     FirebaseMessaging.addListener('notificationActionPerformed', (ev) => {
       const id = ev?.notification?.data?.requestId;
-      S.tab = 'requests'; S.focus = id || null; render();
+      S.focus = id || null; go('requests'); render();
     });
   } catch (e) { console.error('push', e); }
 }
@@ -303,7 +329,7 @@ function render() {
   const open = openRequests();
   const mine = myRequests().filter(isOpen);
   const scroll = document.querySelector('.content')?.scrollTop || 0;
-  const sameTab = document.querySelector('.content')?.dataset.tab === S.tab;
+  const sameTab = document.querySelector(".content")?.dataset.view === S.tab;
   let body = '';
   if (S.tab === 'home') body = homeView(open, mine);
   else if (S.tab === 'requests') body = requestsView(open);
@@ -311,7 +337,7 @@ function render() {
   else body = meView();
 
   $app.innerHTML = `
-    <main class="content" data-tab="${S.tab}">${body}</main>
+    <main class="content" data-view="${S.tab}">${body}</main>
     <nav class="tabbar">
       ${TABS.map((t) => `<button class="tab ${S.tab === t.id ? 'on' : ''}" data-tab="${t.id}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${t.icon}</svg>
@@ -326,8 +352,11 @@ function render() {
   }
 }
 
-function header(title, sub = '') {
-  return `<header class="top small-top"><div class="top-in"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div>${bridgeSvg()}</header>`;
+function header(title, sub = '', back = 'home') {
+  const btn = back === 'types'
+    ? '<button class="nav-btn" data-back aria-label="رجوع">→</button>'
+    : '<button class="nav-btn" data-tab="home" aria-label="الرئيسية"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></button>';
+  return `<header class="top small-top"><div class="top-in row gap">${btn}<div class="grow"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div></div>${bridgeSvg()}</header>`;
 }
 
 function homeView(open, mine) {
@@ -457,9 +486,8 @@ function donorsView() {
   if (S.donorType) {
     const t = S.donorType;
     return `
-      ${header(`متبرعو فصيلة ${bt(t)}`, `ويمكن أن يتبرع لصاحب ${bt(t)} أيضًا: ${donorsFor(t).filter((x) => x !== t).map(bt).join(' ') || '—'}`)}
+      ${header(`متبرعو فصيلة ${bt(t)}`, `ويمكن أن يتبرع لصاحب ${bt(t)} أيضًا: ${donorsFor(t).filter((x) => x !== t).map(bt).join(' ') || '—'}`, 'types')}
       <section class="pad">
-        <button class="link" data-back>→ كل الفصائل</button>
         ${S.donorList === null ? skeleton() : S.donorList.length ? S.donorList.map((d) => `
           <div class="card donor">
             <span class="av">${bt(d.type)}</span>
@@ -482,8 +510,9 @@ function donorsView() {
     </section>`;
 }
 
-async function openDonorType(t) {
-  S.donorType = t; S.donorList = null; render();
+async function openDonorType(t, push = true) {
+  if (push) pushNav({ tab: 'donors', donorType: t });
+  S.tab = 'donors'; S.donorType = t; S.donorList = null; render();
   try {
     const s = await getDocs(query(collection(db, 'donors'), where('type', '==', t), where('available', '==', true), limit(200)));
     S.donorList = s.docs.map((d) => d.data()).sort((a, b) => toDate(b.updatedAt) - toDate(a.updatedAt));
@@ -605,7 +634,7 @@ function needSheet() {
       try {
         try { localStorage.setItem('guardianPhone', phone); } catch (e) { /* لا شيء */ }
         await createRequest({ type, hospital, urgency, units, phone, note });
-        close(); S.tab = 'home'; render();
+        close(); go('home');
         toast('أُرسل الطلب لكل مستخدمي التطبيق، شفى الله مريضكم', 'ok');
       } catch (e) {
         console.error(e); btn.disabled = false;
@@ -658,11 +687,11 @@ function respondSheet(r) {
 // ───────────────────────── الربط ─────────────────────────
 const byId = (id) => S.requests.find((r) => r.id === id);
 function bind() {
-  $app.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; if (S.tab !== 'donors') S.donorType = null; if (S.tab === 'donors' || S.tab === 'home') loadCounts(); render(); window.scrollTo(0, 0); }; });
+  $app.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => go(b.dataset.tab); });
   $app.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => (b.dataset.go === 'give' ? giveSheet() : needSheet()); });
   $app.querySelectorAll('[data-filter]').forEach((b) => { b.onclick = () => { S.filter = b.dataset.filter; render(); }; });
   $app.querySelectorAll('[data-type]').forEach((b) => { b.onclick = () => openDonorType(b.dataset.type); });
-  $app.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => { S.donorType = null; render(); }; });
+  $app.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => history.back(); });
   $app.querySelectorAll('[data-respond]').forEach((b) => { b.onclick = () => respondSheet(byId(b.dataset.respond)); });
   $app.querySelectorAll('[data-withdraw]').forEach((b) => { b.onclick = () => withdraw(byId(b.dataset.withdraw)); });
   $app.querySelectorAll('[data-done]').forEach((b) => { b.onclick = () => closeRequest(byId(b.dataset.done), 'done'); });
