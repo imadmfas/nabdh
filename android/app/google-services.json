@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "426398275778",
+    "project_id": "nabdh-fallujah",
+    "storage_bucket": "nabdh-fallujah.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:426398275778:android:64b0544b594f4d7bd6435b",
+        "android_client_info": {
+          "package_name": "com.drimad.nabdh"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyACdU_GHDvk_1e_nUXs7L2gI-5jNaYUuqY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

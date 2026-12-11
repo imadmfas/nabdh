@@ -1,12 +1,12 @@
 // إعدادات مشروع Firebase الخاص بـ«نبض الفلوجة»
 // هذه المفاتيح عامة بطبيعتها؛ الحماية الفعلية في قواعد Firestore
 export const firebaseConfig = {
-  apiKey: 'PUT_API_KEY',
+  apiKey: 'AIzaSyC47yIigR02jxob84RdE27Apm512045iZo',
   authDomain: 'nabdh-fallujah.firebaseapp.com',
   projectId: 'nabdh-fallujah',
   storageBucket: 'nabdh-fallujah.firebasestorage.app',
-  messagingSenderId: 'PUT_SENDER_ID',
-  appId: 'PUT_APP_ID',
+  messagingSenderId: '426398275778',
+  appId: '1:426398275778:web:c62a72aeff353f66d6435b',
 };
 
 export const isConfigured = !firebaseConfig.apiKey.startsWith('PUT_');
