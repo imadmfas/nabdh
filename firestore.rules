@@ -79,6 +79,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // عدّاد المستخدمين: مدخل واحد لكل جهاز يحمل المنصة ووقت أول دخول فقط
+    match /presence/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.keys().hasOnly(['platform', 'at'])
+        && request.resource.data.platform in ['android', 'web']
+        && request.resource.data.at == request.time;
+      allow update, delete: if false;
+    }
+
     // سجل داخلي لخادم الإشعارات (منع الإزعاج)
     match /limits/{userId} {
       allow read, write: if false;

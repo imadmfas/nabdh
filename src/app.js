@@ -156,6 +156,7 @@ const S = {
   donor: null,         // donors/{uid}
   requests: [],        // آخر الطلبات
   counts: {},          // عدد المتبرعين لكل فصيلة
+  users: null,         // عدد المستخدمين: { all, app, web }
   tab: 'home',
   filter: 'all',
   donorType: null,     // الفصيلة المفتوحة في تبويب المتبرعين
@@ -209,12 +210,38 @@ function start() {
     S.ready = true;
     render();
   }, (e) => { console.error(e); S.ready = true; render(); });
+  registerPresence();
   loadCounts();
   setInterval(loadCounts, 3 * 60 * 1000);
   setupPush();
 }
 
+// يُسجَّل كل جهاز مرة واحدة لحساب عدد المستخدمين (المنصة فقط، بلا أي بيانات شخصية)
+async function registerPresence() {
+  const key = `seen:${uid()}`;
+  try { if (localStorage.getItem(key)) return; } catch (e) { /* لا شيء */ }
+  try {
+    await setDoc(doc(db, 'presence', uid()), { platform: native ? 'android' : 'web', at: serverTimestamp() });
+  } catch (e) { /* مسجّل من قبل */ }
+  try { localStorage.setItem(key, '1'); } catch (e) { /* لا شيء */ }
+  loadUsers();
+}
+
+async function loadUsers() {
+  try {
+    const col = collection(db, 'presence');
+    const [all, app] = await Promise.all([
+      getCountFromServer(col),
+      getCountFromServer(query(col, where('platform', '==', 'android'))),
+    ]);
+    const a = all.data().count; const n = app.data().count;
+    S.users = { all: a, app: n, web: a - n };
+    render();
+  } catch (e) { console.warn('users', e); }
+}
+
 async function loadCounts() {
+  loadUsers();
   try {
     const res = await Promise.all(TYPES.map((t) => getCountFromServer(query(collection(db, 'donors'), where('type', '==', t), where('available', '==', true)))));
     TYPES.forEach((t, i) => { S.counts[t] = res[i].data().count; });
@@ -352,11 +379,20 @@ function render() {
   }
 }
 
+function usersChip() {
+  if (!S.users) return '';
+  const u = S.users;
+  return `<div class="users-chip" title="عدد المستخدمين">
+    <span>👥 <b>${num(u.all)}</b> مستخدم</span><i></i>
+    <span>📱 <b>${num(u.app)}</b> تطبيق</span><i></i>
+    <span>🌐 <b>${num(u.web)}</b> ويب</span></div>`;
+}
+
 function header(title, sub = '', back = 'home') {
   const btn = back === 'types'
     ? '<button class="nav-btn" data-back aria-label="رجوع">→</button>'
     : '<button class="nav-btn" data-tab="home" aria-label="الرئيسية"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></button>';
-  return `<header class="top small-top"><div class="top-in row gap">${btn}<div class="grow"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div></div>${bridgeSvg()}</header>`;
+  return `<header class="top small-top">${usersChip() ? `<div class="top-in">${usersChip()}</div>` : ''}<div class="top-in row gap">${btn}<div class="grow"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div></div>${bridgeSvg()}</header>`;
 }
 
 function homeView(open, mine) {
@@ -365,6 +401,7 @@ function homeView(open, mine) {
   return `
     <header class="top hero">
       <div class="top-in">
+        ${usersChip()}
         <div class="brand">${dropSvg('drop beat')}<div><h1>نبض الفلوجة</h1><p>قطرة منك… حياة لغيرك</p></div></div>
         ${pulseSvg}
         <div class="stats">
