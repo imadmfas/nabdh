@@ -172,7 +172,9 @@ export default {
       const db = fs(env);
       const r = await db.get(token, `requests/${requestId}`);
       if (!r) return json({ error: 'no request' }, 404);
-      const hosp = HOSPITALS[r.hospital] || 'مستشفى في الفلوجة';
+      const hosp = r.hospital === 'other'
+        ? `${r.hospitalName || 'مستشفى'} (${[r.city, r.gov].filter(Boolean).join('، ')})`
+        : (HOSPITALS[r.hospital] || 'مستشفى في الفلوجة');
       const data = { requestId, type: r.type || '' };
 
       if (url.pathname === '/new') {

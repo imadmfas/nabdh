@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import { firebaseConfig, isConfigured, notifyUrl } from './firebase-config.js';
 import {
-  TYPES, canGive, donorsFor, HOSPITALS, hospitalById, URGENCY, urgencyById, MAX_UNITS, EXPIRE_MS,
+  TYPES, canGive, donorsFor, HOSPITALS, hospitalOf, GOVS, URGENCY, urgencyById, MAX_UNITS, EXPIRE_MS,
   cleanPhone, validPhone, intlPhone,
 } from './data.js';
 
@@ -159,6 +159,7 @@ const S = {
   users: null,         // عدد المستخدمين: { all, app, web }
   tab: 'home',
   filter: 'all',
+  gov: null,          // تصفية الطلبات حسب المحافظة
   donorType: null,     // الفصيلة المفتوحة في تبويب المتبرعين
   donorList: [],
   focus: null,         // طلب يُبرز بعد النقر على إشعار
@@ -198,7 +199,7 @@ function start() {
       const r = { id: ch.doc.id, ...ch.doc.data({ serverTimestamps: 'estimate' }) };
       if (ch.doc.metadata.hasPendingWrites || !S.ready) return;
       if (ch.type === 'added' && r.ownerUid !== uid() && toDate(r.createdAt).getTime() > S.start) {
-        toast(`🩸 مطلوب دم ${r.type} — ${hospitalById(r.hospital).short}`, 'err');
+        toast(`🩸 مطلوب دم ${r.type} — ${hospitalOf(r).short}`, 'err');
       }
       if (ch.type === 'modified') {
         const old = S.requests.find((x) => x.id === r.id);
@@ -407,7 +408,7 @@ function homeView(open, mine) {
         <div class="stats">
           <div><b>${num(open.length)}</b><span>طلب مفتوح</span></div>
           <div><b>${num(donors)}</b><span>متبرع متاح</span></div>
-          <div><b>${num(HOSPITALS.length)}</b><span>مستشفى</span></div>
+          <div><b>${num(new Set(S.requests.filter(isOpen).map((r) => hospitalOf(r).gov)).size)}</b><span>محافظة تطلب</span></div>
         </div>
       </div>
       ${bridgeSvg()}
@@ -437,6 +438,8 @@ function emptyState(t, s) {
 function requestsView(open) {
   const types = ['all', 'mine', ...TYPES];
   let list = open;
+  const govsOpen = [...new Set(open.map((r) => hospitalOf(r).gov))];
+  if (S.gov) list = list.filter((r) => hospitalOf(r).gov === S.gov);
   if (S.filter === 'mine' && S.donor) list = open.filter((r) => canGive(S.donor.type, r.type));
   else if (TYPES.includes(S.filter)) list = open.filter((r) => r.type === S.filter);
   const closed = S.requests.filter((r) => !isOpen(r)).slice(0, 10);
@@ -450,19 +453,20 @@ function requestsView(open) {
           return `<button class="chip ${S.filter === t ? 'on' : ''}" data-filter="${t}">${label}</button>`;
         }).join('')}
       </div>
+      ${govsOpen.length > 1 || S.gov ? `<select class="input gov-filter" id="gov-filter"><option value="">📍 كل المحافظات</option>${GOVS.map((g) => `<option ${S.gov === g ? 'selected' : ''}>${g}</option>`).join('')}</select>` : ''}
       ${!S.ready ? skeleton() : list.length ? list.map((r) => requestCard(r, true)).join('') : emptyState('لا توجد طلبات هنا', 'جرّب فصيلة أخرى أو عُد لاحقًا.')}
       ${closed.length ? `<div class="sec-h"><h3>طلبات انتهت</h3></div>${closed.map((r) => closedRow(r)).join('')}` : ''}
     </section>`;
 }
 
 function closedRow(r) {
-  const h = hospitalById(r.hospital);
+  const h = hospitalOf(r);
   const label = r.status === 'done' ? '✅ تم توفير الدم' : r.status === 'cancelled' ? 'أُلغي' : 'انتهت مدته';
-  return `<div class="closed">${bt(r.type)}<span class="grow">${esc(h.short)} · ${ago(r.createdAt)}</span><span class="muted small">${label}</span></div>`;
+  return `<div class="closed">${bt(r.type)}<span class="grow">${esc(h.short)} · ${esc(h.gov)} · ${ago(r.createdAt)}</span><span class="muted small">${label}</span></div>`;
 }
 
 function requestCard(r, full = false) {
-  const h = hospitalById(r.hospital);
+  const h = hospitalOf(r);
   const u = urgencyById(r.urgency);
   const n = respCount(r);
   const units = r.units || 1;
@@ -476,6 +480,7 @@ function requestCard(r, full = false) {
         <div class="grow">
           <div class="urg"><i></i>${esc(u.name)}</div>
           <b class="h">${h.icon} ${esc(h.name)}</b>
+          <div class="place small">📍 ${esc(h.place)}</div>
           <div class="muted small">${ago(r.createdAt)}${r.note ? ` · ${esc(r.note)}` : ''}</div>
         </div>
       </div>
@@ -494,7 +499,7 @@ function requestCard(r, full = false) {
 }
 
 function myRequestCard(r) {
-  const h = hospitalById(r.hospital);
+  const h = hospitalOf(r);
   const u = urgencyById(r.urgency);
   const resp = Object.entries(r.responders || {}).sort((a, b) => a[1].at - b[1].at);
   const units = r.units || 1;
@@ -503,7 +508,7 @@ function myRequestCard(r) {
       <div class="row between"><span class="tag">طلبك</span><span class="muted small">${ago(r.createdAt)}</span></div>
       <div class="req-top">
         <div class="type-badge">${bt(r.type)}</div>
-        <div class="grow"><div class="urg"><i></i>${esc(u.name)}</div><b class="h">${h.icon} ${esc(h.name)}</b></div>
+        <div class="grow"><div class="urg"><i></i>${esc(u.name)}</div><b class="h">${h.icon} ${esc(h.name)}</b><div class="place small">📍 ${esc(h.place)}</div></div>
       </div>
       <div class="meter"><span style="width:${Math.min(100, (resp.length / units) * 100)}%"></span></div>
       <p class="small meter-t">${resp.length ? `🚑 ${num(resp.length)} من ${num(units)} متبرع في الطريق` : '⏳ أُرسل الطلب للجميع، بانتظار أول متبرع…'}</p>
@@ -637,7 +642,16 @@ function needSheet() {
     ${typePicker(null)}
     <label class="lbl">المستشفى</label>
     <div class="opt-list" data-group="hospital">
-      ${HOSPITALS.map((h, i) => `<button type="button" class="opt ${i === 0 ? 'on' : ''}" data-v="${h.id}"><span>${h.icon}</span>${esc(h.name)}</button>`).join('')}
+      ${HOSPITALS.map((h, i) => `<button type="button" class="opt ${i === 0 ? 'on' : ''}" data-v="${h.id}"><span>${h.icon}</span>${esc(h.name)}<small class="opt-sub">الفلوجة</small></button>`).join('')}
+      <button type="button" class="opt opt-add" data-v="other"><span>＋</span>مستشفى آخر في أي محافظة</button>
+    </div>
+    <div class="other-box" id="n-other" hidden>
+      <label class="lbl" for="n-hname">اسم المستشفى</label>
+      <input id="n-hname" class="input" maxlength="60" placeholder="مثال: مستشفى الرمادي التعليمي">
+      <label class="lbl" for="n-city">المدينة أو القضاء</label>
+      <input id="n-city" class="input" maxlength="40" placeholder="مثال: الرمادي">
+      <label class="lbl" for="n-gov">المحافظة</label>
+      <select id="n-gov" class="input"><option value="">اختر المحافظة</option>${GOVS.map((g) => `<option>${g}</option>`).join('')}</select>
     </div>
     <label class="lbl">مستوى الخطورة</label>
     <div class="urg-pick" data-group="urgency">
@@ -655,7 +669,11 @@ function needSheet() {
       g.querySelectorAll('[data-v]').forEach((b) => {
         b.onclick = () => {
           g.querySelectorAll('[data-v]').forEach((x) => x.classList.toggle('on', x === b));
-          if (g.dataset.group === 'hospital') hospital = b.dataset.v; else urgency = b.dataset.v;
+          if (g.dataset.group === 'hospital') {
+            hospital = b.dataset.v;
+            el.querySelector('#n-other').hidden = hospital !== 'other';
+            if (hospital === 'other') el.querySelector('#n-hname').focus();
+          } else urgency = b.dataset.v;
         };
       });
     });
@@ -666,11 +684,20 @@ function needSheet() {
       const phone = cleanPhone(el.querySelector('#n-phone').value);
       const note = el.querySelector('#n-note').value.trim();
       if (!type) return toast('اختر فصيلة دم المريض', 'err');
+      const extra = {};
+      if (hospital === 'other') {
+        extra.hospitalName = el.querySelector('#n-hname').value.trim();
+        extra.city = el.querySelector('#n-city').value.trim();
+        extra.gov = el.querySelector('#n-gov').value;
+        if (extra.hospitalName.length < 3) return toast('اكتب اسم المستشفى', 'err');
+        if (extra.city.length < 2) return toast('اكتب اسم المدينة', 'err');
+        if (!extra.gov) return toast('اختر المحافظة', 'err');
+      }
       if (!validPhone(phone)) return toast('رقم الموبايل يبدأ بـ 07 ويتكون من 11 رقمًا', 'err');
       const btn = el.querySelector('#n-send'); btn.disabled = true;
       try {
         try { localStorage.setItem('guardianPhone', phone); } catch (e) { /* لا شيء */ }
-        await createRequest({ type, hospital, urgency, units, phone, note });
+        await createRequest({ type, hospital, urgency, units, phone, note, ...extra });
         close(); go('home');
         toast('أُرسل الطلب لكل مستخدمي التطبيق، شفى الله مريضكم', 'ok');
       } catch (e) {
@@ -684,7 +711,7 @@ function needSheet() {
 function respondSheet(r) {
   const d = S.donor || {};
   let type = d.type || null;
-  const h = hospitalById(r.hospital);
+  const h = hospitalOf(r);
   sheet(`
     <div class="sheet-h">${dropSvg('drop')}<h3>أنا في الطريق</h3></div>
     <p class="muted small">طلب ${bt(r.type)} في ${esc(h.name)}. سيصل لولي أمر المريض اسمك ورقمك وإشعار بأنك قادم.</p>
@@ -734,6 +761,8 @@ function bind() {
   $app.querySelectorAll('[data-done]').forEach((b) => { b.onclick = () => closeRequest(byId(b.dataset.done), 'done'); });
   $app.querySelectorAll('[data-cancel]').forEach((b) => { b.onclick = () => closeRequest(byId(b.dataset.cancel), 'cancelled'); });
   $app.querySelectorAll('[data-remove-donor]').forEach((b) => { b.onclick = removeDonor; });
+  const gf = $app.querySelector('#gov-filter');
+  if (gf) gf.onchange = () => { S.gov = gf.value || null; render(); };
   const av = $app.querySelector('#avail');
   if (av) av.onchange = () => setAvailable(av.checked).catch(() => toast('تعذّر الحفظ', 'err'));
 }

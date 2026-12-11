@@ -8,6 +8,7 @@ service cloud.firestore {
     function uid() { return request.auth.uid; }
     function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
     function phone(v) { return v is string && v.matches('^07[0-9]{9}$'); }
+    function gov(v) { return v in ['بغداد', 'البصرة', 'نينوى', 'الأنبار', 'أربيل', 'السليمانية', 'دهوك', 'حلبجة', 'كركوك', 'صلاح الدين', 'ديالى', 'بابل', 'كربلاء', 'النجف', 'واسط', 'القادسية', 'ميسان', 'ذي قار', 'المثنى']; }
     function bloodType(v) { return v in ['O-', 'O+', 'A-', 'A+', 'B-', 'B+', 'AB-', 'AB+']; }
 
     // رموز الإشعارات لكل جهاز: لا يراها غير صاحبها (وخادم الإشعارات)
@@ -36,13 +37,20 @@ service cloud.firestore {
       allow read: if signedIn();
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['type', 'hospital', 'urgency', 'units', 'phone', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['type', 'hospital', 'hospitalName', 'city', 'gov', 'urgency', 'units', 'phone', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
         && request.resource.data.ownerUid == uid()
         && request.resource.data.status == 'open'
         && request.resource.data.responders == {}
         && request.resource.data.createdAt == request.time
         && bloodType(request.resource.data.type)
-        && request.resource.data.hospital in ['general', 'women']
+        && (
+          (request.resource.data.hospital in ['general', 'women']
+            && !('hospitalName' in request.resource.data) && !('city' in request.resource.data) && !('gov' in request.resource.data))
+          || (request.resource.data.hospital == 'other'
+            && str(request.resource.data.hospitalName, 3, 60)
+            && str(request.resource.data.city, 2, 40)
+            && gov(request.resource.data.gov))
+        )
         && request.resource.data.urgency in ['now', 'hour', 'hours', 'day', 'days']
         && request.resource.data.units is int && request.resource.data.units >= 1 && request.resource.data.units <= 10
         && phone(request.resource.data.phone)

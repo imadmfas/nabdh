@@ -22,6 +22,18 @@ export const HOSPITALS = [
 ];
 export const hospitalById = (id) => HOSPITALS.find((h) => h.id === id) || { id, name: id, short: id, icon: '🏥' };
 
+// المحافظات العراقية
+export const GOVS = ['بغداد', 'البصرة', 'نينوى', 'الأنبار', 'أربيل', 'السليمانية', 'دهوك', 'حلبجة', 'كركوك', 'صلاح الدين',
+  'ديالى', 'بابل', 'كربلاء', 'النجف', 'واسط', 'القادسية', 'ميسان', 'ذي قار', 'المثنى'];
+
+// اسم المستشفى ومكانه لأي طلب (مستشفيات الفلوجة الجاهزة أو مستشفى يكتبه صاحب الطلب)
+export function hospitalOf(r) {
+  if (r.hospital === 'other') {
+    return { id: 'other', name: r.hospitalName || 'مستشفى', short: r.hospitalName || 'مستشفى', icon: '🏥', city: r.city || '', gov: r.gov || '', place: [r.city, r.gov].filter(Boolean).join('، ') };
+  }
+  return { ...hospitalById(r.hospital), city: 'الفلوجة', gov: 'الأنبار', place: 'الفلوجة، الأنبار' };
+}
+
 // مستويات الخطورة مرتبة من الأشد
 export const URGENCY = [
   { id: 'now', name: 'فوري — حالة طارئة', short: 'فوري', color: 'u-now', rank: 0 },
