@@ -7,6 +7,9 @@
 
 const MAX_AGE_MS = 5 * 60 * 1000;      // لا إشعار لحدث أقدم من خمس دقائق
 const BROADCAST_GAP_MS = 10 * 60 * 1000; // طلب عام واحد لكل جهاز كل عشر دقائق
+// سقف عام لكل الأجهزة معًا: الحساب المجهول يُنشأ بلا حد، فلا يكفي سقف الجهاز وحده لمنع إغراق المتبرعين بإشعارات وهمية.
+// الطلب الزائد يبقى ظاهرًا في التطبيق، والذي يُمنع هو الإشعار العام فقط.
+const GLOBAL_BROADCASTS_PER_HOUR = 20;
 
 const HOSPITALS = { general: 'مستشفى الفلوجة العام', women: 'مستشفى النسائية والأطفال' };
 const URGENCY = { now: 'فوري — حالة طارئة', hour: 'خلال ساعة', hours: 'خلال ساعات', day: 'خلال يوم', days: 'خلال أيام' };
@@ -181,6 +184,11 @@ export default {
         if (r.ownerUid !== uid || r.status !== 'open' || !recent(r.createdAt) || r.notifiedAt) return json({ error: 'rejected' }, 403);
         const lim = await db.get(token, `limits/${uid}`);
         if (lim?.lastBroadcast && Date.now() - Date.parse(lim.lastBroadcast) < BROADCAST_GAP_MS) return json({ error: 'too soon' }, 429);
+        const hour = new Date().toISOString().slice(0, 13);
+        const g = await db.get(token, 'limits/_global');
+        const used = g?.hour === hour ? Number(g.count) || 0 : 0;
+        if (used >= GLOBAL_BROADCASTS_PER_HOUR) return json({ error: 'busy' }, 429);
+        await db.patch(token, 'limits/_global', { hour, count: used + 1 });
         await db.patch(token, `limits/${uid}`, { lastBroadcast: new Date() });
         await db.patch(token, `requests/${requestId}`, { notifiedAt: new Date() });
         const units = r.units > 1 ? ` · مطلوب ${r.units} متبرعين` : '';
@@ -190,15 +198,18 @@ export default {
       }
 
       if (url.pathname === '/respond') {
-        const me = r.responders?.[uid];
-        if (r.status !== 'open' || !me || !recent(me.at)) return json({ error: 'rejected' }, 403);
+        const entry = r.responders?.[uid];
+        if (r.status !== 'open' || !entry || !recent(entry.at)) return json({ error: 'rejected' }, 403);
+        // الاسم والرقم محفوظان في المكان المحمي requests/{id}/private/{uid}
+        const priv = (await db.get(token, `requests/${requestId}/private/${uid}`)) || {};
+        const me = { ...entry, name: priv.name || entry.name || 'متبرع', phone: priv.phone || entry.phone || '' };
         const lim = await db.get(token, `limits/${uid}`);
         if (lim?.lastRespond && Date.now() - Date.parse(lim.lastRespond) < 30 * 1000) return json({ error: 'too soon' }, 429);
         await db.patch(token, `limits/${uid}`, { lastRespond: new Date() });
         const count = Object.keys(r.responders || {}).length;
         const units = r.units || 1;
         let sent = await toUser(env, token, db, r.ownerUid, '🚑 الدم في الطريق إليكم',
-          `${me.name} (${me.type}) قادم للتبرع في ${hosp}. رقمه: ${me.phone}`, { ...data, kind: 'respond' });
+          `${me.name} (${me.type}) قادم للتبرع في ${hosp}.${me.phone ? ` رقمه: ${me.phone}` : ''}`, { ...data, kind: 'respond' });
         if (count === units) {
           sent += await toUser(env, token, db, r.ownerUid, '✅ اكتمل عدد المتبرعين',
             `استجاب ${count} من ${units}. حين يصلكم الدم اضغط «تم توفير الدم» ليعرف الجميع.`, { ...data, kind: 'full' });

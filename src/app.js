@@ -9,7 +9,7 @@ import {
 import {
   initializeFirestore, persistentLocalCache, persistentSingleTabManager, memoryLocalCache,
   doc, collection, setDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, limit, where,
-  serverTimestamp, arrayUnion, deleteField, getCountFromServer, connectFirestoreEmulator, getDocs,
+  serverTimestamp, arrayUnion, deleteField, getCountFromServer, connectFirestoreEmulator, getDocs, getDoc, writeBatch,
 } from 'firebase/firestore';
 import { firebaseConfig, isConfigured, notifyUrl, adminEmail } from './firebase-config.js';
 import {
@@ -163,6 +163,7 @@ const S = {
   gov: null,          // تصفية الطلبات حسب المحافظة
   donorType: null,     // الفصيلة المفتوحة في تبويب المتبرعين
   donorList: [],
+  contacts: {},        // أرقام مسموح لهذا المستخدم برؤيتها: requests/{id}/private/{pid}
   focus: null,         // طلب يُبرز بعد النقر على إشعار
   start: Date.now(),
   pushToken: null,
@@ -198,7 +199,11 @@ let started = false;
 function start() {
   if (started) return; started = true;
   renderSplash();
-  onSnapshot(doc(db, 'donors', uid()), (s) => { S.donor = s.exists() ? s.data() : null; render(); }, () => {});
+  onSnapshot(doc(db, 'donors', uid()), (s) => {
+    S.donor = s.exists() ? s.data() : null;
+    if (S.donor) mirrorDonor(S.donor);
+    render();
+  }, () => {});
   onSnapshot(query(collection(db, 'requests'), orderBy('createdAt', 'desc'), limit(80)), (s) => {
     s.docChanges().forEach((ch) => {
       const r = { id: ch.doc.id, ...ch.doc.data({ serverTimestamps: 'estimate' }) };
@@ -214,6 +219,8 @@ function start() {
     });
     S.requests = s.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
     S.ready = true;
+    migrateMine();
+    loadContacts();
     render();
   }, (e) => { console.error(e); S.ready = true; render(); });
   registerPresence();
@@ -249,7 +256,7 @@ async function loadUsers() {
 async function loadCounts() {
   loadUsers();
   try {
-    const res = await Promise.all(TYPES.map((t) => getCountFromServer(query(collection(db, 'donors'), where('type', '==', t), where('available', '==', true)))));
+    const res = await Promise.all(TYPES.map((t) => getCountFromServer(query(collection(db, 'donorsPublic'), where('type', '==', t), where('available', '==', true)))));
     TYPES.forEach((t, i) => { S.counts[t] = res[i].data().count; });
     render();
   } catch (e) { console.warn('counts', e); }
@@ -295,43 +302,101 @@ async function setupPush() {
 
 // ───────────────────────── العمليات ─────────────────────────
 async function saveDonor({ type, name, phone }) {
-  await setDoc(doc(db, 'donors', uid()), {
-    type, name, phone, available: true, consent: true, updatedAt: serverTimestamp(),
-  });
+  const b = writeBatch(db);
+  b.set(doc(db, 'donors', uid()), { type, name, phone, available: true, consent: true, updatedAt: serverTimestamp() });
+  b.set(doc(db, 'donorsPublic', uid()), { type, available: true, updatedAt: serverTimestamp() });
+  await b.commit();
   loadCounts();
 }
 
 async function setAvailable(v) {
-  await updateDoc(doc(db, 'donors', uid()), { available: v, updatedAt: serverTimestamp() });
+  const b = writeBatch(db);
+  b.update(doc(db, 'donors', uid()), { available: v, updatedAt: serverTimestamp() });
+  b.set(doc(db, 'donorsPublic', uid()), { type: S.donor.type, available: v, updatedAt: serverTimestamp() });
+  await b.commit();
   loadCounts();
 }
 
+// الوجه العام للمتبرع (الفصيلة والإتاحة فقط) يُنسخ مرة لكل جهاز، لمن سجّل قبل هذا التحديث
+async function mirrorDonor(d) {
+  const key = `mirror:${uid()}:${d.type}:${d.available}`;
+  try { if (localStorage.getItem(key)) return; } catch (e) { /* لا شيء */ }
+  try {
+    await setDoc(doc(db, 'donorsPublic', uid()), { type: d.type, available: d.available, updatedAt: serverTimestamp() });
+    try { localStorage.setItem(key, '1'); } catch (e) { /* لا شيء */ }
+  } catch (e) { console.warn('mirror', e); }
+}
+
+// الطلبات القديمة كانت تحمل رقم ولي الأمر ظاهرًا للجميع: ننقله إلى المكان المحمي
+async function migrateMine() {
+  for (const r of S.requests) {
+    if (r.ownerUid !== uid() || !r.phone) continue;
+    try {
+      const b = writeBatch(db);
+      b.set(doc(db, 'requests', r.id, 'private', 'owner'), { phone: r.phone });
+      b.update(doc(db, 'requests', r.id), { phone: deleteField() });
+      await b.commit();
+    } catch (e) { console.warn('migrate', e); }
+  }
+}
+
+// يجلب الأرقام التي يحق لهذا المستخدم رؤيتها فقط
+async function loadContacts() {
+  const want = [];
+  for (const r of S.requests) {
+    if (!isOpen(r)) continue;
+    if (r.ownerUid === uid()) Object.keys(r.responders || {}).forEach((id) => want.push([r.id, id]));
+    else if (iResponded(r)) want.push([r.id, 'owner']);
+  }
+  const todo = want.filter(([rid, pid]) => !S.contacts[`${rid}/${pid}`]);
+  if (!todo.length) return;
+  await Promise.all(todo.map(async ([rid, pid]) => {
+    try {
+      const s = await getDoc(doc(db, 'requests', rid, 'private', pid));
+      if (s.exists()) S.contacts[`${rid}/${pid}`] = s.data();
+    } catch (e) { /* لا صلاحية بعد */ }
+  }));
+  render();
+}
+const contact = (rid, pid) => S.contacts[`${rid}/${pid}`] || null;
+
 async function removeDonor() {
   if (!(await ask('حذف بطاقة المتبرع', 'سيُحذف اسمك ورقمك من قائمة المتبرعين نهائيًّا.', 'حذف', true))) return;
-  await deleteDoc(doc(db, 'donors', uid()));
+  const b = writeBatch(db);
+  b.delete(doc(db, 'donors', uid()));
+  b.delete(doc(db, 'donorsPublic', uid()));
+  await b.commit();
   loadCounts();
   toast('حُذفت بطاقتك من قائمة المتبرعين');
 }
 
-async function createRequest(data) {
+async function createRequest({ phone, ...data }) {
   const ref = doc(collection(db, 'requests'));
-  await setDoc(ref, {
-    ...data, ownerUid: uid(), status: 'open', responders: {}, createdAt: serverTimestamp(),
-  });
+  const b = writeBatch(db);
+  b.set(ref, { ...data, ownerUid: uid(), status: 'open', responders: {}, createdAt: serverTimestamp() });
+  b.set(doc(db, 'requests', ref.id, 'private', 'owner'), { phone });
+  await b.commit();
   ping('/new', { requestId: ref.id });
   return ref.id;
 }
 
 async function respond(r, { name, phone, type }) {
-  await updateDoc(doc(db, 'requests', r.id), {
-    [`responders.${uid()}`]: { name, phone, type, at: Date.now() },
-  });
+  const b = writeBatch(db);
+  b.update(doc(db, 'requests', r.id), { [`responders.${uid()}`]: { type, at: Date.now() } });
+  b.set(doc(db, 'requests', r.id, 'private', uid()), { name, phone });
+  await b.commit();
   ping('/respond', { requestId: r.id });
+  try {
+    const s = await getDoc(doc(db, 'requests', r.id, 'private', 'owner'));
+    if (s.exists()) { S.contacts[`${r.id}/owner`] = s.data(); render(); }
+  } catch (e) { console.warn(e); }
 }
 
 async function withdraw(r) {
   if (!(await ask('إلغاء استجابتك', 'سيُبلّغ صاحب الطلب بأنك لن تأتي. هل تريد الإلغاء؟', 'نعم، ألغِ', true))) return;
   await updateDoc(doc(db, 'requests', r.id), { [`responders.${uid()}`]: deleteField() });
+  try { await deleteDoc(doc(db, 'requests', r.id, 'private', uid())); } catch (e) { /* لا شيء */ }
+  delete S.contacts[`${r.id}/owner`];
 }
 
 // ───── أدوات المشرف ─────
@@ -353,7 +418,34 @@ async function adminLogout() {
 async function adminDelete(r) {
   const h = hospitalOf(r);
   if (!(await ask('حذف الطلب نهائيًّا', `طلب ${r.type} في ${h.name} (${h.place}). سيختفي من التطبيق عند الجميع.`, '🗑 حذف', true))) return;
-  try { await deleteDoc(doc(db, 'requests', r.id)); toast('حُذف الطلب'); } catch (e) { console.error(e); toast('تعذّر الحذف', 'err'); }
+  try { await deleteRequestFully(r.id); toast('حُذف الطلب'); } catch (e) { console.error(e); toast('تعذّر الحذف', 'err'); }
+}
+
+async function deleteRequestFully(id) {
+  const priv = await getDocs(collection(db, 'requests', id, 'private'));
+  const b = writeBatch(db);
+  priv.docs.forEach((d) => b.delete(d.ref));
+  b.delete(doc(db, 'requests', id));
+  await b.commit();
+}
+
+// المشرف: ينسخ الوجه العام (الفصيلة والإتاحة) لكل متبرع سجّل قبل التحديث، ليصحّ العدّاد
+async function adminSyncDonors() {
+  try {
+    const s = await getDocs(collection(db, 'donors'));
+    let n = 0;
+    for (let i = 0; i < s.docs.length; i += 400) {
+      const b = writeBatch(db);
+      s.docs.slice(i, i + 400).forEach((d) => {
+        const x = d.data();
+        b.set(doc(db, 'donorsPublic', d.id), { type: x.type, available: !!x.available, updatedAt: serverTimestamp() });
+        n++;
+      });
+      await b.commit();
+    }
+    loadCounts();
+    toast(`حُدِّث عدّاد ${num(n)} متبرعًا`, 'ok');
+  } catch (e) { console.error(e); toast('تعذّرت المزامنة', 'err'); }
 }
 
 async function adminCleanup() {
@@ -361,7 +453,7 @@ async function adminCleanup() {
   if (!old.length) { toast('لا توجد طلبات منتهية'); return; }
   if (!(await ask('تنظيف الطلبات المنتهية', `سيُحذف ${num(old.length)} طلبًا: ما تم توفيره، وما أُلغي، وما مضى عليه أكثر من ثلاثة أيام.`, '🧹 حذف الكل', true))) return;
   let n = 0;
-  for (const r of old) { try { await deleteDoc(doc(db, 'requests', r.id)); n++; } catch (e) { console.warn(e); } }
+  for (const r of old) { try { await deleteRequestFully(r.id); n++; } catch (e) { console.warn(e); } }
   toast(`حُذف ${num(n)} طلبًا`, 'ok');
 }
 
@@ -528,9 +620,11 @@ function requestCard(r, full = false) {
         ${iResponded(r)
           ? `<button class="btn ok grow" data-withdraw="${r.id}">✔ أنت في الطريق · إلغاء</button>`
           : `<button class="btn primary grow" data-respond="${r.id}">${dropSvg('drop sm')} أنا في الطريق</button>`}
-        <a class="btn icon" href="tel:${esc(r.phone)}" aria-label="اتصال">📞</a>
-        <a class="btn icon wa" href="https://wa.me/${intlPhone(r.phone)}" target="_blank" rel="noopener" aria-label="واتساب">💬</a>
-      </div>`}
+        ${(() => { const c = iResponded(r) && contact(r.id, 'owner'); return c ? `
+        <a class="btn icon" href="tel:${esc(c.phone)}" aria-label="اتصال">📞</a>
+        <a class="btn icon wa" href="https://wa.me/${intlPhone(c.phone)}" target="_blank" rel="noopener" aria-label="واتساب">💬</a>` : ''; })()}
+      </div>
+      ${iResponded(r) ? '' : '<p class="tiny muted">يظهر رقم ولي أمر المريض بعد ضغطك «أنا في الطريق».</p>'}`}
       ${isAdmin() ? `<button class="admin-del" data-admin-del="${r.id}">🗑 حذف الطلب (مشرف)</button>` : ''}
     </article>`;
 }
@@ -549,13 +643,13 @@ function myRequestCard(r) {
       </div>
       <div class="meter"><span style="width:${Math.min(100, (resp.length / units) * 100)}%"></span></div>
       <p class="small meter-t">${resp.length ? `🚑 ${num(resp.length)} من ${num(units)} متبرع في الطريق` : '⏳ أُرسل الطلب للجميع، بانتظار أول متبرع…'}</p>
-      ${resp.map(([, x]) => `
+      ${resp.map(([id, x]) => { const c = contact(r.id, id) || (x.phone ? x : null); return `
         <div class="resp">
           <span class="av">${bt(x.type || '')}</span>
-          <div class="grow"><b>${esc(x.name)}</b><div class="muted tiny" dir="ltr">${esc(x.phone)}</div></div>
-          <a class="btn icon" href="tel:${esc(x.phone)}">📞</a>
-          <a class="btn icon wa" href="https://wa.me/${intlPhone(x.phone)}" target="_blank" rel="noopener">💬</a>
-        </div>`).join('')}
+          <div class="grow"><b>${esc(c?.name || 'متبرع')}</b><div class="muted tiny" dir="ltr">${esc(c?.phone || '…')}</div></div>
+          ${c ? `<a class="btn icon" href="tel:${esc(c.phone)}">📞</a>
+          <a class="btn icon wa" href="https://wa.me/${intlPhone(c.phone)}" target="_blank" rel="noopener">💬</a>` : ''}
+        </div>`; }).join('')}
       <button class="btn ok wide" data-done="${r.id}">✅ تم توفير الدم</button>
       <button class="link danger center wide" data-cancel="${r.id}">إلغاء الطلب</button>
     </article>`;
@@ -564,16 +658,16 @@ function myRequestCard(r) {
 function donorsView() {
   if (S.donorType) {
     const t = S.donorType;
+    const n = S.counts[t];
     return `
       ${header(`متبرعو فصيلة ${bt(t)}`, `ويمكن أن يتبرع لصاحب ${bt(t)} أيضًا: ${donorsFor(t).filter((x) => x !== t).map(bt).join(' ') || '—'}`, 'types')}
       <section class="pad">
-        ${S.donorList === null ? skeleton() : S.donorList.length ? S.donorList.map((d) => `
-          <div class="card donor">
-            <span class="av">${bt(d.type)}</span>
-            <div class="grow"><b>${esc(d.name)}</b><div class="muted tiny" dir="ltr">${esc(d.phone)}</div></div>
-            <a class="btn icon" href="tel:${esc(d.phone)}">📞</a>
-            <a class="btn icon wa" href="https://wa.me/${intlPhone(d.phone)}" target="_blank" rel="noopener">💬</a>
-          </div>`).join('') : emptyState('لا يوجد متبرعون متاحون بهذه الفصيلة بعد', 'شارك التطبيق مع أصدقائك ليزداد العدد.')}
+        <div class="card center">
+          <div class="dc-type" dir="ltr">${esc(t)}</div>
+          <b>${n == null ? '…' : `${num(n)} متبرع متاح`}</b>
+          <p class="small muted">حفاظًا على خصوصية المتبرعين لا تُعرض أسماؤهم وأرقامهم. أرسل طلب دم، فيصل إشعار فوري لكل مستخدمي التطبيق، ويتواصل معك من يستطيع الحضور.</p>
+          <button class="btn primary wide" data-go="need">＋ اطلب دمًا الآن</button>
+        </div>
       </section>`;
   }
   return `
@@ -591,12 +685,8 @@ function donorsView() {
 
 async function openDonorType(t, push = true) {
   if (push) pushNav({ tab: 'donors', donorType: t });
-  S.tab = 'donors'; S.donorType = t; S.donorList = null; render();
-  try {
-    const s = await getDocs(query(collection(db, 'donors'), where('type', '==', t), where('available', '==', true), limit(200)));
-    S.donorList = s.docs.map((d) => d.data()).sort((a, b) => toDate(b.updatedAt) - toDate(a.updatedAt));
-  } catch (e) { console.error(e); S.donorList = []; }
-  if (S.donorType === t) render();
+  S.tab = 'donors'; S.donorType = t; render();
+  loadCounts();
 }
 
 function meView() {
@@ -615,16 +705,16 @@ function meView() {
         </div>
         <label class="switch-row card">
           <div class="grow"><b>${d.available ? 'متاح للتبرع' : 'غير متاح حاليًّا'}</b>
-          <div class="muted small">${d.available ? 'يظهر اسمك في قائمة المتبرعين' : 'أُخفي اسمك من القائمة (مثلًا بعد تبرّع قريب)'}</div></div>
+          <div class="muted small">${d.available ? 'تُحسب ضمن المتبرعين المتاحين، ويبقى اسمك ورقمك محجوبين' : 'لا تُحسب ضمن المتاحين (مثلًا بعد تبرّع قريب)'}</div></div>
           <input type="checkbox" class="switch" id="avail" ${d.available ? 'checked' : ''}>
         </label>
         <div class="row gap"><button class="btn ghost grow" data-go="give">تعديل البيانات</button><button class="btn ghost danger-t grow" data-remove-donor>حذف بطاقتي</button></div>
         <p class="tiny muted center">ينصح الأطباء عادةً بفاصل ثلاثة أشهر تقريبًا بين تبرّعين بالدم الكامل.</p>`
-      : `<div class="empty">${dropSvg('drop soft')}<b>لم تسجّل متبرعًا بعد</b><p class="muted small">سجّل فصيلتك واسمك ورقمك مرة واحدة، ليجدك من يحتاج.</p><button class="btn primary" data-go="give">سجّل الآن</button></div>`}
+      : `<div class="empty">${dropSvg('drop soft')}<b>لم تسجّل متبرعًا بعد</b><p class="muted small">سجّل فصيلتك مرة واحدة، ويصلك إشعار حين يُطلب دم. اسمك ورقمك لا يراهما أحد غيرك.</p><button class="btn primary" data-go="give">سجّل الآن</button></div>`}
       <div class="sec-h"><h3>طلباتي</h3></div>
       ${past.length ? past.map((r) => (isOpen(r) ? myRequestCard(r) : closedRow(r))).join('') : '<p class="muted small">لم تطلب دمًا من هذا الجهاز.</p>'}
       ${isAdmin()
-        ? `<div class="admin-box"><b>🛡️ أنت المشرف</b><p class="small muted">يظهر لك زر الحذف تحت كل طلب في صفحة الطلبات، وزر لحذف الطلبات المنتهية كلها.</p><div class="row gap"><button class="btn ghost grow" data-tab="requests">إدارة الطلبات</button><button class="btn ghost grow" data-admin-out>خروج المشرف</button></div></div>`
+        ? `<div class="admin-box"><b>🛡️ أنت المشرف</b><p class="small muted">يظهر لك زر الحذف تحت كل طلب في صفحة الطلبات، وزر لحذف الطلبات المنتهية كلها.</p><button class="btn ghost wide" data-admin-sync>🔄 مزامنة عدّاد المتبرعين</button><div class="row gap"><button class="btn ghost grow" data-tab="requests">إدارة الطلبات</button><button class="btn ghost grow" data-admin-out>خروج المشرف</button></div></div>`
         : native ? '' : '<button class="link center wide tiny muted" data-admin-in>🛡️ دخول المشرف</button>'}
       <div class="links tiny"><a href="privacy.html">سياسة الخصوصية</a> · <a href="terms.html">شروط الاستخدام</a> · <a href="delete-account.html">حذف البيانات</a></div>
     </section>`;
@@ -654,7 +744,7 @@ function giveSheet() {
     <input id="g-name" class="input" maxlength="40" placeholder="مثال: أحمد محمود" value="${esc(d.name || '')}" autocomplete="name">
     <label class="lbl" for="g-phone">رقم الموبايل</label>
     <input id="g-phone" class="input" inputmode="tel" dir="ltr" maxlength="15" placeholder="07XXXXXXXXX" value="${esc(d.phone || '')}" autocomplete="tel">
-    <label class="check"><input type="checkbox" id="g-ok" ${S.donor ? 'checked' : ''}> أوافق على ظهور اسمي ورقمي لمن يحتاج دمًا داخل التطبيق</label>
+    <label class="check"><input type="checkbox" id="g-ok" ${S.donor ? 'checked' : ''}> أوافق على تلقّي إشعارات طلبات الدم، وعلى وصول اسمي ورقمي إلى صاحب الطلب حين أعلن أني في الطريق إليه</label>
     <button class="btn primary wide" id="g-save">${S.donor ? 'حفظ' : 'سجّلني متبرعًا'}</button>`, (el, close) => {
     wirePicker(el, (t) => { type = t; });
     el.querySelector('#g-save').onclick = async () => {
@@ -663,7 +753,7 @@ function giveSheet() {
       if (!type) return toast('اختر فصيلة دمك', 'err');
       if (name.length < 2) return toast('اكتب اسمك', 'err');
       if (!validPhone(phone)) return toast('رقم الموبايل يبدأ بـ 07 ويتكون من 11 رقمًا', 'err');
-      if (!el.querySelector('#g-ok').checked) return toast('وافق على ظهور بياناتك ليصل إليك المحتاج', 'err');
+      if (!el.querySelector('#g-ok').checked) return toast('وافق على الشرط ليكتمل تسجيلك', 'err');
       const btn = el.querySelector('#g-save'); btn.disabled = true;
       try {
         await saveDonor({ type, name, phone });
@@ -803,6 +893,7 @@ function bind() {
   $app.querySelectorAll('[data-remove-donor]').forEach((b) => { b.onclick = removeDonor; });
   $app.querySelectorAll('[data-admin-del]').forEach((b) => { b.onclick = () => adminDelete(byId(b.dataset.adminDel)); });
   $app.querySelectorAll('[data-admin-clean]').forEach((b) => { b.onclick = adminCleanup; });
+  $app.querySelectorAll('[data-admin-sync]').forEach((b) => { b.onclick = adminSyncDonors; });
   $app.querySelectorAll('[data-admin-in]').forEach((b) => { b.onclick = adminLogin; });
   $app.querySelectorAll('[data-admin-out]').forEach((b) => { b.onclick = adminLogout; });
   const gf = $app.querySelector('#gov-filter');

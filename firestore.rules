@@ -20,9 +20,9 @@ service cloud.firestore {
         && request.resource.data.tokens.size() <= 10;
     }
 
-    // المتبرعون: يراهم كل مستخدمي التطبيق، ولا يعدّل البطاقة إلا صاحبها
+    // بطاقة المتبرع الكاملة (الاسم والرقم): لا يراها إلا صاحبها والمشرف
     match /donors/{userId} {
-      allow read: if signedIn();
+      allow read: if signedIn() && (uid() == userId || isAdmin());
       allow create, update: if signedIn() && uid() == userId
         && request.resource.data.keys().hasOnly(['type', 'name', 'phone', 'available', 'consent', 'updatedAt'])
         && bloodType(request.resource.data.type)
@@ -33,12 +33,22 @@ service cloud.firestore {
       allow delete: if signedIn() && uid() == userId;
     }
 
+    // الوجه العام للمتبرع: الفصيلة والإتاحة فقط، بلا اسم ولا رقم (لحساب الأعداد)
+    match /donorsPublic/{userId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && (uid() == userId || isAdmin())
+        && request.resource.data.keys().hasOnly(['type', 'available', 'updatedAt'])
+        && bloodType(request.resource.data.type)
+        && request.resource.data.available is bool;
+      allow delete: if signedIn() && (uid() == userId || isAdmin());
+    }
+
     // طلبات الدم
     match /requests/{rid} {
       allow read: if signedIn();
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['type', 'hospital', 'hospitalName', 'city', 'gov', 'urgency', 'units', 'phone', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['type', 'hospital', 'hospitalName', 'city', 'gov', 'urgency', 'units', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
         && request.resource.data.ownerUid == uid()
         && request.resource.data.status == 'open'
         && request.resource.data.responders == {}
@@ -54,7 +64,6 @@ service cloud.firestore {
         )
         && request.resource.data.urgency in ['now', 'hour', 'hours', 'day', 'days']
         && request.resource.data.units is int && request.resource.data.units >= 1 && request.resource.data.units <= 10
-        && phone(request.resource.data.phone)
         && str(request.resource.data.note, 0, 80);
 
       allow update: if signedIn() && (
@@ -66,6 +75,11 @@ service cloud.firestore {
           && request.resource.data.doneAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'doneAt'])
         ) || (
+          // ترحيل الطلبات القديمة: صاحب الطلب يحذف رقمه من الوجه العام
+          resource.data.ownerUid == uid()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['phone'])
+          && !('phone' in request.resource.data)
+        ) || (
           // متبرع يعلن أنه في الطريق أو يلغي استجابته (يمسّ مدخله وحده)
           resource.data.status == 'open'
           && resource.data.ownerUid != uid()
@@ -75,9 +89,7 @@ service cloud.firestore {
             !(uid() in request.resource.data.responders)
             || (
               request.resource.data.responders.size() <= 30
-              && request.resource.data.responders[uid()].keys().hasOnly(['name', 'phone', 'type', 'at'])
-              && str(request.resource.data.responders[uid()].name, 2, 40)
-              && phone(request.resource.data.responders[uid()].phone)
+              && request.resource.data.responders[uid()].keys().hasOnly(['type', 'at'])
               && bloodType(request.resource.data.responders[uid()].type)
               && request.resource.data.responders[uid()].at is int
             )
@@ -87,6 +99,31 @@ service cloud.firestore {
 
       // الحذف للمشرف وحده
       allow delete: if isAdmin();
+
+      // أرقام الهواتف: «owner» رقم ولي أمر المريض، و{uid} اسم المتبرع المستجيب ورقمه.
+      // رقم ولي الأمر يراه صاحب الطلب ومن أعلن أنه في الطريق فقط،
+      // ورقم المتبرع يراه هو وصاحب الطلب فقط.
+      match /private/{pid} {
+        function req() { return get(/databases/$(database)/documents/requests/$(rid)).data; }
+        function reqAfter() { return getAfter(/databases/$(database)/documents/requests/$(rid)).data; }
+        allow get: if signedIn() && (
+          isAdmin()
+          || req().ownerUid == uid()
+          || pid == uid()
+          || (pid == 'owner' && uid() in req().responders)
+        );
+        allow list: if isAdmin();
+        allow create, update: if signedIn() && (
+          (pid == 'owner' && reqAfter().ownerUid == uid()
+            && request.resource.data.keys().hasOnly(['phone'])
+            && phone(request.resource.data.phone))
+          || (pid == uid() && reqAfter().ownerUid != uid() && uid() in reqAfter().responders
+            && request.resource.data.keys().hasOnly(['name', 'phone'])
+            && str(request.resource.data.name, 2, 40)
+            && phone(request.resource.data.phone))
+        );
+        allow delete: if signedIn() && (isAdmin() || pid == uid() || req().ownerUid == uid());
+      }
     }
 
     // عدّاد المستخدمين: مدخل واحد لكل جهاز يحمل المنصة ووقت أول دخول فقط
