@@ -13,9 +13,10 @@ import {
 } from 'firebase/firestore';
 import { firebaseConfig, isConfigured, notifyUrl, adminEmail } from './firebase-config.js';
 import {
-  TYPES, canGive, donorsFor, HOSPITALS, hospitalOf, GOVS, URGENCY, urgencyById, MAX_UNITS, EXPIRE_MS,
-  cleanPhone, validPhone, intlPhone,
+  TYPES, canGive, donorsFor, HOSPITALS, hospitalOf, GOVS, DISTRICTS, validPlace, isFallujah, topicFor, QUESTIONS,
+  URGENCY, urgencyById, MAX_UNITS, EXPIRE_MS, cleanPhone, validPhone, intlPhone,
 } from './data.js';
+import L from 'leaflet';
 
 const native = Capacitor.isNativePlatform();
 const $app = document.getElementById('app');
@@ -160,7 +161,10 @@ const S = {
   users: null,         // عدد المستخدمين: { all, app, web }
   tab: 'home',
   filter: 'all',
-  gov: null,          // تصفية الطلبات حسب المحافظة
+  gov: 'district',     // تصفية الطلبات: district قضائي، govMine محافظتي، '' كل العراق، أو اسم محافظة
+  home: loadHome(),    // مكان السكن { gov, district } لتصل إشعارات القضاء
+  pos: null,           // آخر موقع جغرافي معروف لهذا الجهاز
+  watches: {},         // مشاركة الموقع المباشر: requestId → watchId
   donorType: null,     // الفصيلة المفتوحة في تبويب المتبرعين
   donorList: [],
   contacts: {},        // أرقام مسموح لهذا المستخدم برؤيتها: requests/{id}/private/{pid}
@@ -170,6 +174,9 @@ const S = {
   ready: false,
 };
 const uid = () => S.user?.uid;
+function loadHome() { try { const h = JSON.parse(localStorage.getItem('home') || 'null'); return h && validPlace(h.gov, h.district) ? h : null; } catch (e) { return null; } }
+const placeOf = (r) => { const h = hospitalOf(r); return { gov: h.gov, district: h.district }; };
+const inMyDistrict = (r) => !!S.home && placeOf(r).gov === S.home.gov && placeOf(r).district === S.home.district;
 // المشرف: من دخل بحساب جوجل المعتمد في firebase-config.js (والقواعد تتحقق من ذلك على الخادم)
 const isAdmin = () => !!S.user?.email && S.user.email === adminEmail && S.user.emailVerified;
 const isOpen = (r) => r.status === 'open' && Date.now() - toDate(r.createdAt).getTime() < EXPIRE_MS;
@@ -208,7 +215,7 @@ function start() {
     s.docChanges().forEach((ch) => {
       const r = { id: ch.doc.id, ...ch.doc.data({ serverTimestamps: 'estimate' }) };
       if (ch.doc.metadata.hasPendingWrites || !S.ready) return;
-      if (ch.type === 'added' && r.ownerUid !== uid() && toDate(r.createdAt).getTime() > S.start) {
+      if (ch.type === 'added' && r.ownerUid !== uid() && toDate(r.createdAt).getTime() > S.start && (!S.home || inMyDistrict(r))) {
         toast(`🩸 مطلوب دم ${r.type} — ${hospitalOf(r).short}`, 'err');
       }
       if (ch.type === 'modified') {
@@ -221,9 +228,13 @@ function start() {
     S.ready = true;
     migrateMine();
     loadContacts();
+    syncSharing();
     render();
   }, (e) => { console.error(e); S.ready = true; render(); });
   registerPresence();
+  askLocation();
+  if (!S.home && S.donor?.district) setHome(S.donor.gov, S.donor.district, false);
+  setTimeout(() => { if (!S.home && !document.querySelector('.sheet-wrap')) homeSheet(true); }, 1200);
   loadCounts();
   setInterval(loadCounts, 3 * 60 * 1000);
   setupPush();
@@ -256,7 +267,9 @@ async function loadUsers() {
 async function loadCounts() {
   loadUsers();
   try {
-    const res = await Promise.all(TYPES.map((t) => getCountFromServer(query(collection(db, 'donorsPublic'), where('type', '==', t), where('available', '==', true)))));
+    const base = [where('available', '==', true)];
+    if (S.home) base.push(where('gov', '==', S.home.gov), where('district', '==', S.home.district));
+    const res = await Promise.all(TYPES.map((t) => getCountFromServer(query(collection(db, 'donorsPublic'), where('type', '==', t), ...base))));
     TYPES.forEach((t, i) => { S.counts[t] = res[i].data().count; });
     render();
   } catch (e) { console.warn('counts', e); }
@@ -291,7 +304,9 @@ async function setupPush() {
     } catch (e) { /* القناة موجودة */ }
     const { token } = await FirebaseMessaging.getToken();
     await saveToken(token);
-    await FirebaseMessaging.subscribeToTopic({ topic: 'all' });
+    try { await FirebaseMessaging.unsubscribeFromTopic({ topic: 'all' }); } catch (e) { /* لا شيء */ }
+    if (S.home) await FirebaseMessaging.subscribeToTopic({ topic: topicFor(S.home.gov, S.home.district) });
+    S.pushReady = true;
     FirebaseMessaging.addListener('tokenReceived', ({ token: t }) => saveToken(t));
     FirebaseMessaging.addListener('notificationActionPerformed', (ev) => {
       const id = ev?.notification?.data?.requestId;
@@ -300,11 +315,80 @@ async function setupPush() {
   } catch (e) { console.error('push', e); }
 }
 
+// ───────────────────────── مكان السكن والموقع ─────────────────────────
+async function setHome(gov, district, notify = true) {
+  const old = S.home;
+  S.home = { gov, district };
+  try { localStorage.setItem('home', JSON.stringify(S.home)); } catch (e) { /* لا شيء */ }
+  if (native && S.pushReady) {
+    try {
+      if (old && (old.gov !== gov || old.district !== district)) await FirebaseMessaging.unsubscribeFromTopic({ topic: topicFor(old.gov, old.district) });
+      await FirebaseMessaging.subscribeToTopic({ topic: topicFor(gov, district) });
+    } catch (e) { console.warn('topic', e); }
+  }
+  S.gov = 'district';
+  loadCounts(); render();
+  if (notify) toast(`ستصلك طلبات الدم في قضاء ${district} 📍`, 'ok');
+}
+
+// يُطلب الموقع الجغرافي عند كل فتح للتطبيق، ويُستعمل للخريطة المباشرة
+let locWarned = false;
+function askLocation() {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition(
+    (p) => { S.pos = { lat: p.coords.latitude, lng: p.coords.longitude }; },
+    () => { if (!locWarned) { locWarned = true; toast('فعّل الموقع الجغرافي ليرى أهل المريض طريقك إليهم', 'err'); } },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 },
+  );
+}
+
+const sharingKey = () => `sharing:${uid()}`;
+const sharingList = () => { try { return JSON.parse(localStorage.getItem(sharingKey()) || '[]'); } catch (e) { return []; } };
+const saveSharing = (ids) => { try { localStorage.setItem(sharingKey(), JSON.stringify(ids)); } catch (e) { /* لا شيء */ } };
+const isSharing = (rid) => !!S.watches[rid];
+
+function startSharing(rid) {
+  if (!navigator.geolocation || S.watches[rid]) return;
+  let last = 0; let lastPos = null;
+  const id = navigator.geolocation.watchPosition(async (p) => {
+    const cur = { lat: p.coords.latitude, lng: p.coords.longitude };
+    S.pos = cur;
+    const moved = lastPos ? Math.hypot(cur.lat - lastPos.lat, cur.lng - lastPos.lng) * 111000 : Infinity;
+    if (Date.now() - last < 8000 && moved < 30) return;
+    last = Date.now(); lastPos = cur;
+    try {
+      await setDoc(doc(db, 'requests', rid, 'tracks', uid()), { lat: cur.lat, lng: cur.lng, acc: Math.round(p.coords.accuracy || 0), at: Date.now() });
+    } catch (e) { console.warn('track', e); stopSharing(rid, false); }
+  }, () => { toast('لم نتمكن من قراءة موقعك، فعّل الموقع الجغرافي', 'err'); stopSharing(rid, false); },
+  { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+  S.watches[rid] = id;
+  saveSharing([...new Set([...sharingList(), rid])]);
+  render();
+}
+
+async function stopSharing(rid, removeDoc = true) {
+  if (S.watches[rid] != null) navigator.geolocation.clearWatch(S.watches[rid]);
+  delete S.watches[rid];
+  saveSharing(sharingList().filter((x) => x !== rid));
+  if (removeDoc) { try { await deleteDoc(doc(db, 'requests', rid, 'tracks', uid())); } catch (e) { /* لا شيء */ } }
+  render();
+}
+
+// يستأنف المشاركة بعد إعادة فتح التطبيق، ويوقفها حين يُغلق الطلب
+function syncSharing() {
+  for (const rid of sharingList()) {
+    const r = S.requests.find((x) => x.id === rid);
+    if (r && isOpen(r) && iResponded(r)) startSharing(rid);
+    else if (S.watches[rid] != null || !r || !isOpen(r)) stopSharing(rid, !!r);
+  }
+}
+
 // ───────────────────────── العمليات ─────────────────────────
-async function saveDonor({ type, name, phone }) {
+async function saveDonor({ type, name, phone, gov, district, health }) {
+  const available = !(health.hijama || health.donated);
   const b = writeBatch(db);
-  b.set(doc(db, 'donors', uid()), { type, name, phone, available: true, consent: true, updatedAt: serverTimestamp() });
-  b.set(doc(db, 'donorsPublic', uid()), { type, available: true, updatedAt: serverTimestamp() });
+  b.set(doc(db, 'donors', uid()), { type, name, phone, gov, district, health, available, consent: true, updatedAt: serverTimestamp() });
+  b.set(doc(db, 'donorsPublic', uid()), { type, gov, district, available, updatedAt: serverTimestamp() });
   await b.commit();
   loadCounts();
 }
@@ -312,17 +396,17 @@ async function saveDonor({ type, name, phone }) {
 async function setAvailable(v) {
   const b = writeBatch(db);
   b.update(doc(db, 'donors', uid()), { available: v, updatedAt: serverTimestamp() });
-  b.set(doc(db, 'donorsPublic', uid()), { type: S.donor.type, available: v, updatedAt: serverTimestamp() });
+  b.set(doc(db, 'donorsPublic', uid()), { type: S.donor.type, ...(S.donor.gov ? { gov: S.donor.gov, district: S.donor.district } : {}), available: v, updatedAt: serverTimestamp() });
   await b.commit();
   loadCounts();
 }
 
 // الوجه العام للمتبرع (الفصيلة والإتاحة فقط) يُنسخ مرة لكل جهاز، لمن سجّل قبل هذا التحديث
 async function mirrorDonor(d) {
-  const key = `mirror:${uid()}:${d.type}:${d.available}`;
+  const key = `mirror:${uid()}:${d.type}:${d.available}:${d.district || ''}`;
   try { if (localStorage.getItem(key)) return; } catch (e) { /* لا شيء */ }
   try {
-    await setDoc(doc(db, 'donorsPublic', uid()), { type: d.type, available: d.available, updatedAt: serverTimestamp() });
+    await setDoc(doc(db, 'donorsPublic', uid()), { type: d.type, ...(d.gov ? { gov: d.gov, district: d.district } : {}), available: d.available, updatedAt: serverTimestamp() });
     try { localStorage.setItem(key, '1'); } catch (e) { /* لا شيء */ }
   } catch (e) { console.warn('mirror', e); }
 }
@@ -380,12 +464,13 @@ async function createRequest({ phone, ...data }) {
   return ref.id;
 }
 
-async function respond(r, { name, phone, type }) {
+async function respond(r, { name, phone, type, share }) {
   const b = writeBatch(db);
   b.update(doc(db, 'requests', r.id), { [`responders.${uid()}`]: { type, at: Date.now() } });
   b.set(doc(db, 'requests', r.id, 'private', uid()), { name, phone });
   await b.commit();
   ping('/respond', { requestId: r.id });
+  if (share) startSharing(r.id);
   try {
     const s = await getDoc(doc(db, 'requests', r.id, 'private', 'owner'));
     if (s.exists()) { S.contacts[`${r.id}/owner`] = s.data(); render(); }
@@ -394,6 +479,7 @@ async function respond(r, { name, phone, type }) {
 
 async function withdraw(r) {
   if (!(await ask('إلغاء استجابتك', 'سيُبلّغ صاحب الطلب بأنك لن تأتي. هل تريد الإلغاء؟', 'نعم، ألغِ', true))) return;
+  await stopSharing(r.id);
   await updateDoc(doc(db, 'requests', r.id), { [`responders.${uid()}`]: deleteField() });
   try { await deleteDoc(doc(db, 'requests', r.id, 'private', uid())); } catch (e) { /* لا شيء */ }
   delete S.contacts[`${r.id}/owner`];
@@ -423,8 +509,10 @@ async function adminDelete(r) {
 
 async function deleteRequestFully(id) {
   const priv = await getDocs(collection(db, 'requests', id, 'private'));
+  const tracks = await getDocs(collection(db, 'requests', id, 'tracks'));
   const b = writeBatch(db);
   priv.docs.forEach((d) => b.delete(d.ref));
+  tracks.docs.forEach((d) => b.delete(d.ref));
   b.delete(doc(db, 'requests', id));
   await b.commit();
 }
@@ -460,7 +548,7 @@ async function adminCleanup() {
 async function closeRequest(r, status) {
   const done = status === 'done';
   const ok = await ask(done ? 'تم توفير الدم؟' : 'إلغاء الطلب',
-    done ? 'سيصل إشعار لكل مستخدمي التطبيق بأن الطلب لم يعد بحاجة إلى متبرعين.' : 'سيُخفى الطلب من القائمة، ويُبلّغ المتبرعون الذين استجابوا.',
+    done ? 'سيصل إشعار لمستخدمي التطبيق في القضاء بأن الطلب لم يعد بحاجة إلى متبرعين.' : 'سيُخفى الطلب من القائمة، ويُبلّغ المتبرعون الذين استجابوا.',
     done ? '✅ نعم، تم توفيره' : 'إلغاء الطلب', !done);
   if (!ok) return;
   await updateDoc(doc(db, 'requests', r.id), { status, doneAt: serverTimestamp() });
@@ -508,6 +596,9 @@ function render() {
   }
 }
 
+const infoBtn = () => '<button class="nav-btn info-btn" data-tips aria-label="التعليمات والنصائح">ℹ️</button>';
+const homeChip = () => `<button class="home-chip" data-home>📍 ${S.home ? `${esc(S.home.district)}، ${esc(S.home.gov)}` : 'حدّد قضاءك'} <span>تغيير</span></button>`;
+
 function usersChip() {
   if (!S.users) return '';
   const u = S.users;
@@ -521,21 +612,23 @@ function header(title, sub = '', back = 'home') {
   const btn = back === 'types'
     ? '<button class="nav-btn" data-back aria-label="رجوع">→</button>'
     : '<button class="nav-btn" data-tab="home" aria-label="الرئيسية"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></button>';
-  return `<header class="top small-top">${usersChip() ? `<div class="top-in">${usersChip()}</div>` : ''}<div class="top-in row gap">${btn}<div class="grow"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div></div>${bridgeSvg()}</header>`;
+  return `<header class="top small-top">${usersChip() ? `<div class="top-in">${usersChip()}</div>` : ''}<div class="top-in row gap">${btn}<div class="grow"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div>${infoBtn()}</div>${bridgeSvg()}</header>`;
 }
 
 function homeView(open, mine) {
   const donors = Object.values(S.counts).reduce((a, b) => a + b, 0);
-  const urgent = open.filter((r) => r.ownerUid !== uid()).slice(0, 3);
+  const near = open.filter((r) => r.ownerUid !== uid() && (!S.home || inMyDistrict(r)));
+  const urgent = near.slice(0, 3);
   return `
     <header class="top hero">
       <div class="top-in">
-        ${usersChip()}
+        <div class="row between top-row">${usersChip()}${infoBtn()}</div>
         <div class="brand">${dropSvg('drop beat')}<div><h1>نبض الفلوجة</h1><p>قطرة منك… حياة لغيرك</p></div></div>
+        ${homeChip()}
         ${pulseSvg}
         <div class="stats">
           <div><b>${num(open.length)}</b><span>طلب مفتوح</span></div>
-          <div><b>${num(donors)}</b><span>متبرع متاح</span></div>
+          <div><b>${num(donors)}</b><span>${S.home ? 'متبرع في قضائك' : 'متبرع متاح'}</span></div>
           <div><b>${num(new Set(S.requests.filter(isOpen).map((r) => hospitalOf(r).gov)).size)}</b><span>محافظة تطلب</span></div>
         </div>
       </div>
@@ -549,12 +642,12 @@ function homeView(open, mine) {
         </button>
         <button class="big need" data-go="need">
           <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
-          <b>أطلب دمًا</b><small>يصل الطلب للجميع فورًا</small>
+          <b>أطلب دمًا</b><small>يصل الطلب لأهل القضاء فورًا</small>
         </button>
       </div>
       ${mine.map((r) => myRequestCard(r)).join('')}
-      <div class="sec-h"><h3>طلبات تنتظر متبرعًا</h3>${open.length ? '<button class="link" data-tab="requests">الكل ←</button>' : ''}</div>
-      ${!S.ready ? skeleton() : urgent.length ? urgent.map((r) => requestCard(r)).join('') : emptyState('لا توجد طلبات مفتوحة الآن', 'الحمد لله. حين يُطلب دم يصلك إشعار فورًا.')}
+      <div class="sec-h"><h3>${S.home ? `طلبات في قضاء ${esc(S.home.district)}` : 'طلبات تنتظر متبرعًا'}</h3>${open.length ? '<button class="link" data-tab="requests">الكل ←</button>' : ''}</div>
+      ${!S.ready ? skeleton() : urgent.length ? urgent.map((r) => requestCard(r)).join('') : emptyState(S.home ? `لا توجد طلبات مفتوحة في قضاء ${esc(S.home.district)}` : 'لا توجد طلبات مفتوحة الآن', 'الحمد لله. حين يُطلب دم في قضائك يصلك إشعار فورًا.')}
     </section>`;
 }
 
@@ -566,10 +659,12 @@ function emptyState(t, s) {
 function requestsView(open) {
   const types = ['all', 'mine', ...TYPES];
   let list = open;
-  const govsOpen = [...new Set(open.map((r) => hospitalOf(r).gov))];
-  if (S.gov) list = list.filter((r) => hospitalOf(r).gov === S.gov);
-  if (S.filter === 'mine' && S.donor) list = open.filter((r) => canGive(S.donor.type, r.type));
-  else if (TYPES.includes(S.filter)) list = open.filter((r) => r.type === S.filter);
+  const scope = S.home ? S.gov : (S.gov === 'district' || S.gov === 'govMine' ? '' : S.gov);
+  if (scope === 'district') list = list.filter(inMyDistrict);
+  else if (scope === 'govMine') list = list.filter((r) => placeOf(r).gov === S.home.gov);
+  else if (scope) list = list.filter((r) => placeOf(r).gov === scope);
+  if (S.filter === 'mine' && S.donor) list = list.filter((r) => canGive(S.donor.type, r.type));
+  else if (TYPES.includes(S.filter)) list = list.filter((r) => r.type === S.filter);
   const closed = S.requests.filter((r) => !isOpen(r)).slice(0, isAdmin() ? 80 : 10);
   return `
     ${header('طلبات الدم', 'مرتّبة حسب الخطورة')}
@@ -581,8 +676,12 @@ function requestsView(open) {
           return `<button class="chip ${S.filter === t ? 'on' : ''}" data-filter="${t}">${label}</button>`;
         }).join('')}
       </div>
-      ${govsOpen.length > 1 || S.gov ? `<select class="input gov-filter" id="gov-filter"><option value="">📍 كل المحافظات</option>${GOVS.map((g) => `<option ${S.gov === g ? 'selected' : ''}>${g}</option>`).join('')}</select>` : ''}
-      ${!S.ready ? skeleton() : list.length ? list.map((r) => requestCard(r, true)).join('') : emptyState('لا توجد طلبات هنا', 'جرّب فصيلة أخرى أو عُد لاحقًا.')}
+      <select class="input gov-filter" id="gov-filter">
+        ${S.home ? `<option value="district" ${scope === 'district' ? 'selected' : ''}>📍 قضائي: ${esc(S.home.district)}</option><option value="govMine" ${scope === 'govMine' ? 'selected' : ''}>محافظتي: ${esc(S.home.gov)}</option>` : ''}
+        <option value="" ${!scope ? 'selected' : ''}>🇮🇶 كل العراق</option>
+        ${GOVS.map((g) => `<option value="${g}" ${scope === g ? 'selected' : ''}>${g}</option>`).join('')}
+      </select>
+      ${!S.ready ? skeleton() : list.length ? list.map((r) => requestCard(r, true)).join('') : emptyState('لا توجد طلبات هنا', 'جرّب فصيلة أخرى أو وسّع النطاق إلى المحافظة أو كل العراق.')}
       ${closed.length ? `<div class="sec-h"><h3>طلبات انتهت</h3>${isAdmin() ? '<button class="link danger" data-admin-clean>🧹 حذف المنتهية كلها</button>' : ''}</div>${closed.map((r) => closedRow(r)).join('')}` : ''}
     </section>`;
 }
@@ -624,7 +723,11 @@ function requestCard(r, full = false) {
         <a class="btn icon" href="tel:${esc(c.phone)}" aria-label="اتصال">📞</a>
         <a class="btn icon wa" href="https://wa.me/${intlPhone(c.phone)}" target="_blank" rel="noopener" aria-label="واتساب">💬</a>` : ''; })()}
       </div>
-      ${iResponded(r) ? '' : '<p class="tiny muted">يظهر رقم ولي أمر المريض بعد ضغطك «أنا في الطريق».</p>'}`}
+      ${iResponded(r)
+        ? (isSharing(r.id)
+          ? `<div class="share-on"><i></i><span class="grow">تشارك موقعك المباشر مع أهل المريض</span><button class="link" data-stop-share="${r.id}">وصلتُ · إيقاف</button></div>`
+          : `<button class="link small" data-start-share="${r.id}">📍 شارك موقعي المباشر مع أهل المريض</button>`)
+        : '<p class="tiny muted">يظهر رقم ولي أمر المريض بعد ضغطك «أنا في الطريق».</p>'}`}
       ${isAdmin() ? `<button class="admin-del" data-admin-del="${r.id}">🗑 حذف الطلب (مشرف)</button>` : ''}
     </article>`;
 }
@@ -650,6 +753,7 @@ function myRequestCard(r) {
           ${c ? `<a class="btn icon" href="tel:${esc(c.phone)}">📞</a>
           <a class="btn icon wa" href="https://wa.me/${intlPhone(c.phone)}" target="_blank" rel="noopener">💬</a>` : ''}
         </div>`; }).join('')}
+      ${resp.length ? `<button class="btn ghost wide map-btn" data-map="${r.id}">🗺️ تتبّع المتبرعين على الخريطة مباشرة</button>` : ''}
       <button class="btn ok wide" data-done="${r.id}">✅ تم توفير الدم</button>
       <button class="link danger center wide" data-cancel="${r.id}">إلغاء الطلب</button>
     </article>`;
@@ -664,14 +768,14 @@ function donorsView() {
       <section class="pad">
         <div class="card center">
           <div class="dc-type" dir="ltr">${esc(t)}</div>
-          <b>${n == null ? '…' : `${num(n)} متبرع متاح`}</b>
-          <p class="small muted">حفاظًا على خصوصية المتبرعين لا تُعرض أسماؤهم وأرقامهم. أرسل طلب دم، فيصل إشعار فوري لكل مستخدمي التطبيق، ويتواصل معك من يستطيع الحضور.</p>
+          <b>${n == null ? '…' : `${num(n)} متبرع متاح${S.home ? ` في قضاء ${esc(S.home.district)}` : ''}`}</b>
+          <p class="small muted">حفاظًا على خصوصية المتبرعين لا تُعرض أسماؤهم وأرقامهم. أرسل طلب دم، فيصل إشعار فوري لمستخدمي التطبيق في القضاء، ويتواصل معك من يستطيع الحضور.</p>
           <button class="btn primary wide" data-go="need">＋ اطلب دمًا الآن</button>
         </div>
       </section>`;
   }
   return `
-    ${header('المتبرعون', 'اختر الفصيلة لترى المتبرعين المتاحين')}
+    ${header('المتبرعون', S.home ? `المتاحون في قضاء ${esc(S.home.district)}` : 'اختر الفصيلة لترى المتبرعين المتاحين')}
     <section class="pad">
       <div class="types-grid">
         ${TYPES.map((t) => `<button class="type-tile" data-type="${t}">${dropSvg('drop')}<b dir="ltr">${t}</b><span>${S.counts[t] == null ? '…' : `${num(S.counts[t])} متبرع`}</span></button>`).join('')}
@@ -701,6 +805,7 @@ function meView() {
           <div class="dc-type" dir="ltr">${esc(d.type)}</div>
           <b class="dc-name">${esc(d.name)}</b>
           <div class="dc-phone" dir="ltr">${esc(d.phone)}</div>
+          ${d.district ? `<div class="dc-place">📍 ${esc(d.district)}، ${esc(d.gov)}</div>` : ''}
           ${pulseSvg}
         </div>
         <label class="switch-row card">
@@ -709,8 +814,11 @@ function meView() {
           <input type="checkbox" class="switch" id="avail" ${d.available ? 'checked' : ''}>
         </label>
         <div class="row gap"><button class="btn ghost grow" data-go="give">تعديل البيانات</button><button class="btn ghost danger-t grow" data-remove-donor>حذف بطاقتي</button></div>
+        ${d.district ? '' : '<p class="small warn center">حدّث بياناتك واختر محافظتك وقضاءك ليصلك طلب الدم القريب منك.</p>'}
         <p class="tiny muted center">ينصح الأطباء عادةً بفاصل ثلاثة أشهر تقريبًا بين تبرّعين بالدم الكامل.</p>`
       : `<div class="empty">${dropSvg('drop soft')}<b>لم تسجّل متبرعًا بعد</b><p class="muted small">سجّل فصيلتك مرة واحدة، ويصلك إشعار حين يُطلب دم. اسمك ورقمك لا يراهما أحد غيرك.</p><button class="btn primary" data-go="give">سجّل الآن</button></div>`}
+      <div class="card place-card"><div class="grow"><b>📍 قضاء السكن</b><div class="small muted">${S.home ? `${esc(S.home.district)}، ${esc(S.home.gov)} — تصلك إشعارات طلباته` : 'لم تحدّده بعد، فلن تصلك الإشعارات'}</div></div><button class="btn ghost" data-home>${S.home ? 'تغيير' : 'حدّد'}</button></div>
+      <button class="btn ghost wide" data-tips>ℹ️ التعليمات والنصائح للمتبرعين</button>
       <div class="sec-h"><h3>طلباتي</h3></div>
       ${past.length ? past.map((r) => (isOpen(r) ? myRequestCard(r) : closedRow(r))).join('') : '<p class="muted small">لم تطلب دمًا من هذا الجهاز.</p>'}
       ${isAdmin()
@@ -733,55 +841,158 @@ function wirePicker(el, onPick) {
   });
 }
 
+function placeFields(prefix, gov, district) {
+  return `
+    <label class="lbl" for="${prefix}-gov">المحافظة</label>
+    <select id="${prefix}-gov" class="input"><option value="">اختر المحافظة</option>${GOVS.map((g) => `<option ${g === gov ? 'selected' : ''}>${g}</option>`).join('')}</select>
+    <label class="lbl" for="${prefix}-dist">القضاء</label>
+    <select id="${prefix}-dist" class="input" ${gov ? '' : 'disabled'}>${districtOptions(gov, district)}</select>`;
+}
+function districtOptions(gov, district) {
+  if (!gov) return '<option value="">اختر المحافظة أولًا</option>';
+  return `<option value="">اختر القضاء</option>${DISTRICTS[gov].map((d) => `<option ${d === district ? 'selected' : ''}>${d}</option>`).join('')}`;
+}
+function wirePlace(el, prefix, onChange) {
+  const g = el.querySelector(`#${prefix}-gov`); const d = el.querySelector(`#${prefix}-dist`);
+  g.onchange = () => { d.innerHTML = districtOptions(g.value, ''); d.disabled = !g.value; onChange?.(g.value, ''); };
+  d.onchange = () => onChange?.(g.value, d.value);
+  return () => ({ gov: g.value, district: d.value });
+}
+
+function homeSheet(first = false) {
+  const h = S.home || {};
+  sheet(`
+    <div class="sheet-h">📍<h3>${first ? 'أين تسكن؟' : 'قضاء السكن'}</h3></div>
+    <p class="muted small">تصلك إشعارات طلبات الدم في قضائك فقط، فلا يزعجك طلب في مكان بعيد.</p>
+    ${placeFields('h', h.gov, h.district)}
+    <button class="btn primary wide" id="h-save">حفظ</button>`, (el, close) => {
+    const get = wirePlace(el, 'h');
+    el.querySelector('#h-save').onclick = () => {
+      const { gov, district } = get();
+      if (!gov) return toast('اختر المحافظة', 'err');
+      if (!district) return toast('اختر القضاء', 'err');
+      setHome(gov, district); close();
+    };
+  });
+}
+
+function tipsSheet() {
+  sheet(`
+    <div class="sheet-h">ℹ️<h3>التعليمات والنصائح</h3></div>
+    <div class="tips">
+      <h4>🚬 هل يتبرع المدخّن؟</h4>
+      <p>يمكن للمدخنين التبرع بالدم، فالتدخين وحده لا يُعدّ مانعًا من التبرع، بشرط أن تكون حالتهم الصحية جيدة وأن يستوفوا شروط التبرع.</p>
+      <p><b>لكن توجد بعض الإرشادات:</b></p>
+      <ul>
+        <li>يُفضّل عدم التدخين قبل التبرع مباشرة.</li>
+        <li>يُنصح بالامتناع عن التدخين مدة ساعتين على الأقل بعد التبرع.</li>
+        <li>يجب التأكد من عدم وجود أمراض قلبية أو تنفسية تمنع التبرع.</li>
+        <li>يجب أن تكون نسبة الهيموغلوبين والضغط ضمن الحدود المقبولة.</li>
+      </ul>
+      <div class="tip-note"><b>معلومة مهمة:</b> المدخّن لا يُرفض تلقائيًّا من التبرع، وإنما يخضع للفحوصات والتقييم الصحي مثل بقية المتبرعين.</div>
+      <h4>⛔ حالات المنع الدائم أو طويل الأمد</h4>
+      <ul>
+        <li>المصابون بفيروس نقص المناعة البشرية (HIV).</li>
+        <li>المصابون بالتهاب الكبد الفيروسي B أو C.</li>
+        <li>المصابون ببعض أمراض القلب الخطيرة.</li>
+        <li>المصابون ببعض أمراض الدم واضطرابات النزف.</li>
+        <li>من لديهم تاريخ مرضي لبعض الأمراض المعدية أو الخطيرة التي تمنع التبرع وفق التقييم الطبي.</li>
+      </ul>
+      <h4>🩸 قبل التبرع وبعده</h4>
+      <ul>
+        <li>يُنصح بفاصل تسعين يومًا تقريبًا بين تبرّعين، وبعد الحجامة.</li>
+        <li>القرار الأخير في صلاحية التبرع لمختبر المستشفى والطبيب المختص.</li>
+      </ul>
+    </div>
+    <button class="btn primary wide" data-close>فهمت</button>`);
+}
+
 function giveSheet() {
   const d = S.donor || {};
   let type = d.type || null;
+  const health = { ...(d.health || {}) };
+  const place = { gov: d.gov || S.home?.gov || '', district: d.district || S.home?.district || '' };
   sheet(`
     <div class="sheet-h">${dropSvg('drop')}<h3>${S.donor ? 'تعديل بطاقة المتبرع' : 'سجّل متبرعًا'}</h3></div>
     <label class="lbl">فصيلة دمك</label>
     ${typePicker(type)}
+    ${placeFields('g', place.gov, place.district)}
     <label class="lbl" for="g-name">اسمك</label>
     <input id="g-name" class="input" maxlength="40" placeholder="مثال: أحمد محمود" value="${esc(d.name || '')}" autocomplete="name">
     <label class="lbl" for="g-phone">رقم الموبايل</label>
     <input id="g-phone" class="input" inputmode="tel" dir="ltr" maxlength="15" placeholder="07XXXXXXXXX" value="${esc(d.phone || '')}" autocomplete="tel">
+    <label class="lbl">أسئلة قبل التبرع <button type="button" class="link tiny" data-tips-inline>ℹ️ التعليمات</button></label>
+    <div class="qs">
+      ${QUESTIONS.map((q, i) => `<div class="q"><span class="grow">${num(i + 1)}. ${q.text}</span>
+        <div class="yn" data-q="${q.id}">
+          <button type="button" class="${health[q.id] === true ? 'on yes' : ''}" data-yn="1">نعم</button>
+          <button type="button" class="${health[q.id] === false ? 'on no' : ''}" data-yn="0">لا</button>
+        </div></div>`).join('')}
+    </div>
+    <p class="tiny muted">إجاباتك لا يراها أحد غيرك، وتساعدك على معرفة جاهزيتك للتبرع.</p>
     <label class="check"><input type="checkbox" id="g-ok" ${S.donor ? 'checked' : ''}> أوافق على تلقّي إشعارات طلبات الدم، وعلى وصول اسمي ورقمي إلى صاحب الطلب حين أعلن أني في الطريق إليه</label>
     <button class="btn primary wide" id="g-save">${S.donor ? 'حفظ' : 'سجّلني متبرعًا'}</button>`, (el, close) => {
     wirePicker(el, (t) => { type = t; });
+    const getPlace = wirePlace(el, 'g');
+    el.querySelector('[data-tips-inline]').onclick = tipsSheet;
+    el.querySelectorAll('.yn').forEach((g) => {
+      g.querySelectorAll('button').forEach((b) => {
+        b.onclick = () => {
+          const yes = b.dataset.yn === '1';
+          health[g.dataset.q] = yes;
+          g.querySelectorAll('button').forEach((x) => { x.classList.remove('on', 'yes', 'no'); });
+          b.classList.add('on', yes ? 'yes' : 'no');
+        };
+      });
+    });
     el.querySelector('#g-save').onclick = async () => {
       const name = el.querySelector('#g-name').value.trim();
       const phone = cleanPhone(el.querySelector('#g-phone').value);
+      const { gov, district } = getPlace();
       if (!type) return toast('اختر فصيلة دمك', 'err');
+      if (!gov) return toast('اختر المحافظة', 'err');
+      if (!district) return toast('اختر القضاء', 'err');
       if (name.length < 2) return toast('اكتب اسمك', 'err');
       if (!validPhone(phone)) return toast('رقم الموبايل يبدأ بـ 07 ويتكون من 11 رقمًا', 'err');
+      const missing = QUESTIONS.findIndex((q) => typeof health[q.id] !== 'boolean');
+      if (missing >= 0) return toast(`أجب عن السؤال ${num(missing + 1)}`, 'err');
       if (!el.querySelector('#g-ok').checked) return toast('وافق على الشرط ليكتمل تسجيلك', 'err');
       const btn = el.querySelector('#g-save'); btn.disabled = true;
       try {
-        await saveDonor({ type, name, phone });
-        close(); toast(`جزاك الله خيرًا، أنت الآن ضمن متبرعي ${type} 🩸`, 'ok');
+        await saveDonor({ type, name, phone, gov, district, health });
+        if (!S.home) await setHome(gov, district, false);
+        close();
+        const notes = [];
+        if (health.hijama || health.donated) notes.push('سُجّلت، وستظهر «غير متاح» حتى يمضي تسعون يومًا على الحجامة أو التبرع. فعّل الإتاحة من «بطاقتي» حينها.');
+        if (health.chronic || health.highBlood) notes.push('راجع الطبيب قبل التبرع للتأكد من ملاءمة حالتك.');
+        if (health.smoker) notes.push('امتنع عن التدخين قبل التبرع مباشرة، وساعتين على الأقل بعده.');
+        if (notes.length) {
+          // ننتظر حتى تكتمل خطوة الرجوع الخاصة بالنافذة السابقة
+          setTimeout(() => sheet(`<div class="sheet-h">🩺<h3>جزاك الله خيرًا</h3></div>${notes.map((n) => `<p class="small">• ${n}</p>`).join('')}<div class="row gap"><button class="btn ghost grow" data-tips-x>ℹ️ التعليمات</button><button class="btn primary grow" data-close>حسنًا</button></div>`,
+            (x, c) => { x.querySelector('[data-tips-x]').onclick = () => { c(); setTimeout(tipsSheet, 400); }; }), 400);
+        } else toast(`جزاك الله خيرًا، أنت الآن ضمن متبرعي ${type} 🩸`, 'ok');
       } catch (e) { console.error(e); btn.disabled = false; toast('تعذّر الحفظ، تأكّد من الإنترنت', 'err'); }
     };
   });
 }
 
 function needSheet() {
-  let type = null; let hospital = HOSPITALS[0].id; let urgency = 'now'; let units = 1;
+  let type = null; let urgency = 'now'; let units = 1;
+  let gov = S.home?.gov || ''; let district = S.home?.district || '';
+  let hospital = isFallujah(gov, district) ? HOSPITALS[0].id : 'other';
   const last = (() => { try { return localStorage.getItem('guardianPhone') || ''; } catch (e) { return ''; } })();
   sheet(`
     <div class="sheet-h need-h"><span class="plus">+</span><h3>طلب دم</h3></div>
     <label class="lbl">فصيلة دم المريض</label>
     ${typePicker(null)}
+    ${placeFields('n', gov, district)}
     <label class="lbl">المستشفى</label>
-    <div class="opt-list" data-group="hospital">
-      ${HOSPITALS.map((h, i) => `<button type="button" class="opt ${i === 0 ? 'on' : ''}" data-v="${h.id}"><span>${h.icon}</span>${esc(h.name)}<small class="opt-sub">الفلوجة</small></button>`).join('')}
-      <button type="button" class="opt opt-add" data-v="other"><span>＋</span>مستشفى آخر في أي محافظة</button>
+    <div class="opt-list" data-group="hospital" id="n-fallujah" ${isFallujah(gov, district) ? '' : 'hidden'}>
+      ${HOSPITALS.map((h, i) => `<button type="button" class="opt ${i === 0 ? 'on' : ''}" data-v="${h.id}"><span>${h.icon}</span>${esc(h.name)}</button>`).join('')}
+      <button type="button" class="opt opt-add" data-v="other"><span>＋</span>مستشفى آخر</button>
     </div>
-    <div class="other-box" id="n-other" hidden>
-      <label class="lbl" for="n-hname">اسم المستشفى</label>
-      <input id="n-hname" class="input" maxlength="60" placeholder="مثال: مستشفى الرمادي التعليمي">
-      <label class="lbl" for="n-city">المدينة أو القضاء</label>
-      <input id="n-city" class="input" maxlength="40" placeholder="مثال: الرمادي">
-      <label class="lbl" for="n-gov">المحافظة</label>
-      <select id="n-gov" class="input"><option value="">اختر المحافظة</option>${GOVS.map((g) => `<option>${g}</option>`).join('')}</select>
+    <div id="n-other" ${hospital === 'other' ? '' : 'hidden'}>
+      <input id="n-hname" class="input" maxlength="60" placeholder="اكتب اسم المستشفى، مثال: مستشفى الرمادي التعليمي">
     </div>
     <label class="lbl">مستوى الخطورة</label>
     <div class="urg-pick" data-group="urgency">
@@ -793,8 +1004,20 @@ function needSheet() {
     <input id="n-phone" class="input" inputmode="tel" dir="ltr" maxlength="15" placeholder="07XXXXXXXXX" value="${esc(last)}" autocomplete="tel">
     <label class="lbl" for="n-note">ملاحظة (اختياري)</label>
     <input id="n-note" class="input" maxlength="80" placeholder="مثال: ردهة الطوارئ، عملية ولادة…">
-    <button class="btn primary wide big-send" id="n-send">${dropSvg('drop sm')} أرسل الطلب للجميع</button>`, (el, close) => {
+    <button class="btn primary wide big-send" id="n-send">${dropSvg('drop sm')} أرسل الطلب لأهل القضاء</button>`, (el, close) => {
     wirePicker(el, (t) => { type = t; });
+    const fal = el.querySelector('#n-fallujah');
+    const syncHospital = () => {
+      const f = isFallujah(gov, district);
+      fal.hidden = !f;
+      if (!f) hospital = 'other';
+      else if (hospital === 'other' && !fal.querySelector('.opt-add.on')) {
+        hospital = HOSPITALS[0].id;
+        fal.querySelectorAll('[data-v]').forEach((x) => x.classList.toggle('on', x.dataset.v === hospital));
+      }
+      el.querySelector('#n-other').hidden = hospital !== 'other';
+    };
+    wirePlace(el, 'n', (g, d) => { gov = g; district = d; syncHospital(); });
     el.querySelectorAll('[data-group]').forEach((g) => {
       g.querySelectorAll('[data-v]').forEach((b) => {
         b.onclick = () => {
@@ -814,14 +1037,12 @@ function needSheet() {
       const phone = cleanPhone(el.querySelector('#n-phone').value);
       const note = el.querySelector('#n-note').value.trim();
       if (!type) return toast('اختر فصيلة دم المريض', 'err');
-      const extra = {};
+      if (!gov) return toast('اختر المحافظة', 'err');
+      if (!district) return toast('اختر القضاء', 'err');
+      const extra = { gov, district };
       if (hospital === 'other') {
         extra.hospitalName = el.querySelector('#n-hname').value.trim();
-        extra.city = el.querySelector('#n-city').value.trim();
-        extra.gov = el.querySelector('#n-gov').value;
         if (extra.hospitalName.length < 3) return toast('اكتب اسم المستشفى', 'err');
-        if (extra.city.length < 2) return toast('اكتب اسم المدينة', 'err');
-        if (!extra.gov) return toast('اختر المحافظة', 'err');
       }
       if (!validPhone(phone)) return toast('رقم الموبايل يبدأ بـ 07 ويتكون من 11 رقمًا', 'err');
       const btn = el.querySelector('#n-send'); btn.disabled = true;
@@ -829,7 +1050,7 @@ function needSheet() {
         try { localStorage.setItem('guardianPhone', phone); } catch (e) { /* لا شيء */ }
         await createRequest({ type, hospital, urgency, units, phone, note, ...extra });
         close(); go('home');
-        toast('أُرسل الطلب لكل مستخدمي التطبيق، شفى الله مريضكم', 'ok');
+        toast(`أُرسل الطلب لأهل قضاء ${district}، شفى الله مريضكم`, 'ok');
       } catch (e) {
         console.error(e); btn.disabled = false;
         toast(String(e.code).includes('permission') ? 'لا يمكن إرسال أكثر من طلب خلال دقائق' : 'تعذّر الإرسال، تأكّد من الإنترنت', 'err');
@@ -852,6 +1073,7 @@ function respondSheet(r) {
     <input id="r-name" class="input" maxlength="40" value="${esc(d.name || '')}" placeholder="اسمك">
     <label class="lbl" for="r-phone">رقم موبايلك</label>
     <input id="r-phone" class="input" inputmode="tel" dir="ltr" maxlength="15" value="${esc(d.phone || '')}" placeholder="07XXXXXXXXX">
+    <label class="check"><input type="checkbox" id="r-share" checked> شارك موقعي المباشر مع أهل المريض ليروا طريقي إليهم على الخريطة</label>
     <button class="btn primary wide" id="r-go">🚑 أؤكد أني قادم</button>`, (el, close) => {
     const fit = () => {
       const p = el.querySelector('#r-fit');
@@ -871,11 +1093,45 @@ function respondSheet(r) {
       if (!validPhone(phone)) return toast('رقم الموبايل يبدأ بـ 07 ويتكون من 11 رقمًا', 'err');
       const btn = el.querySelector('#r-go'); btn.disabled = true;
       try {
-        await respond(r, { name, phone, type });
+        await respond(r, { name, phone, type, share: el.querySelector('#r-share').checked });
         close(); toast('جزاك الله خيرًا، وصل لأهل المريض أنك في الطريق 🚑', 'ok');
       } catch (e) { console.error(e); btn.disabled = false; toast('تعذّر الإرسال، ربما أُغلق الطلب', 'err'); }
     };
   });
+}
+
+// ───────────────────────── الخريطة المباشرة ─────────────────────────
+const pin = (cls, label) => L.divIcon({ className: '', html: `<div class="pin ${cls}"><span>${label}</span></div>`, iconSize: [40, 48], iconAnchor: [20, 46] });
+
+function mapSheet(r) {
+  let map; let unsub; const markers = {}; let fitted = false; let tick;
+  sheet(`
+    <div class="sheet-h">🗺️<h3>المتبرعون في الطريق</h3></div>
+    <div id="live-map" class="live-map" dir="ltr"></div>
+    <div id="map-list" class="map-list"></div>`, (el) => {
+    map = L.map(el.querySelector('#live-map'), { zoomControl: true, attributionControl: true }).setView(S.pos ? [S.pos.lat, S.pos.lng] : [33.35, 43.78], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+    setTimeout(() => map.invalidateSize(), 300);
+    if (S.pos) markers.__me = L.marker([S.pos.lat, S.pos.lng], { icon: pin('me', 'أنت') }).addTo(map);
+    const draw = (docs) => {
+      const list = [];
+      docs.forEach((d) => {
+        const t = d.data(); const c = contact(r.id, d.id); const type = r.responders?.[d.id]?.type || '';
+        const label = esc(type || '🩸');
+        if (markers[d.id]) markers[d.id].setLatLng([t.lat, t.lng]);
+        else markers[d.id] = L.marker([t.lat, t.lng], { icon: pin('donor', label) }).addTo(map);
+        markers[d.id].bindTooltip(`${esc(c?.name || 'متبرع')} · ${ago(t.at)}`);
+        list.push(`<div class="ml-row"><span class="av">${bt(type)}</span><div class="grow"><b>${esc(c?.name || 'متبرع')}</b><div class="tiny muted">آخر تحديث ${ago(t.at)}</div></div>${c ? `<a class="btn icon" href="tel:${esc(c.phone)}">📞</a>` : ''}</div>`);
+      });
+      Object.keys(markers).forEach((k) => { if (k !== '__me' && !docs.find((d) => d.id === k)) { map.removeLayer(markers[k]); delete markers[k]; } });
+      el.querySelector('#map-list').innerHTML = list.length ? list.join('') : '<p class="small muted center">لم يشارك أي متبرع موقعه بعد. يظهر هنا حين يفعّل مشاركة الموقع.</p>';
+      const pts = Object.values(markers).map((m) => m.getLatLng());
+      if (pts.length && !fitted) { map.fitBounds(L.latLngBounds(pts).pad(0.3), { maxZoom: 15 }); fitted = docs.length > 0; }
+    };
+    let lastDocs = [];
+    unsub = onSnapshot(collection(db, 'requests', r.id, 'tracks'), (s) => { lastDocs = s.docs; draw(lastDocs); }, (e) => console.warn(e));
+    tick = setInterval(() => draw(lastDocs), 30000);
+  }, () => { unsub?.(); clearInterval(tick); map?.remove(); });
 }
 
 // ───────────────────────── الربط ─────────────────────────
@@ -897,7 +1153,12 @@ function bind() {
   $app.querySelectorAll('[data-admin-in]').forEach((b) => { b.onclick = adminLogin; });
   $app.querySelectorAll('[data-admin-out]').forEach((b) => { b.onclick = adminLogout; });
   const gf = $app.querySelector('#gov-filter');
-  if (gf) gf.onchange = () => { S.gov = gf.value || null; render(); };
+  if (gf) gf.onchange = () => { S.gov = gf.value; render(); };
+  $app.querySelectorAll('[data-tips]').forEach((b) => { b.onclick = tipsSheet; });
+  $app.querySelectorAll('[data-home]').forEach((b) => { b.onclick = () => homeSheet(); });
+  $app.querySelectorAll('[data-map]').forEach((b) => { b.onclick = () => mapSheet(byId(b.dataset.map)); });
+  $app.querySelectorAll('[data-stop-share]').forEach((b) => { b.onclick = () => { stopSharing(b.dataset.stopShare); toast('أوقفتَ مشاركة موقعك'); }; });
+  $app.querySelectorAll('[data-start-share]').forEach((b) => { b.onclick = () => startSharing(b.dataset.startShare); });
   const av = $app.querySelector('#avail');
   if (av) av.onchange = () => setAvailable(av.checked).catch(() => toast('تعذّر الحفظ', 'err'));
 }

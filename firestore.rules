@@ -24,8 +24,12 @@ service cloud.firestore {
     match /donors/{userId} {
       allow read: if signedIn() && (uid() == userId || isAdmin());
       allow create, update: if signedIn() && uid() == userId
-        && request.resource.data.keys().hasOnly(['type', 'name', 'phone', 'available', 'consent', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['type', 'name', 'phone', 'gov', 'district', 'health', 'available', 'consent', 'updatedAt'])
         && bloodType(request.resource.data.type)
+        && gov(request.resource.data.gov)
+        && str(request.resource.data.district, 2, 40)
+        && request.resource.data.health is map
+        && request.resource.data.health.keys().hasOnly(['hijama', 'donated', 'smoker', 'highBlood', 'tests', 'chronic'])
         && str(request.resource.data.name, 2, 40)
         && phone(request.resource.data.phone)
         && request.resource.data.available is bool
@@ -37,7 +41,7 @@ service cloud.firestore {
     match /donorsPublic/{userId} {
       allow read: if signedIn();
       allow create, update: if signedIn() && (uid() == userId || isAdmin())
-        && request.resource.data.keys().hasOnly(['type', 'available', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['type', 'gov', 'district', 'available', 'updatedAt'])
         && bloodType(request.resource.data.type)
         && request.resource.data.available is bool;
       allow delete: if signedIn() && (uid() == userId || isAdmin());
@@ -48,7 +52,9 @@ service cloud.firestore {
       allow read: if signedIn();
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['type', 'hospital', 'hospitalName', 'city', 'gov', 'urgency', 'units', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['type', 'hospital', 'hospitalName', 'gov', 'district', 'urgency', 'units', 'note', 'ownerUid', 'status', 'responders', 'createdAt'])
+        && gov(request.resource.data.gov)
+        && str(request.resource.data.district, 2, 40)
         && request.resource.data.ownerUid == uid()
         && request.resource.data.status == 'open'
         && request.resource.data.responders == {}
@@ -56,11 +62,10 @@ service cloud.firestore {
         && bloodType(request.resource.data.type)
         && (
           (request.resource.data.hospital in ['general', 'women']
-            && !('hospitalName' in request.resource.data) && !('city' in request.resource.data) && !('gov' in request.resource.data))
+            && request.resource.data.gov == 'الأنبار' && request.resource.data.district == 'الفلوجة'
+            && !('hospitalName' in request.resource.data))
           || (request.resource.data.hospital == 'other'
-            && str(request.resource.data.hospitalName, 3, 60)
-            && str(request.resource.data.city, 2, 40)
-            && gov(request.resource.data.gov))
+            && str(request.resource.data.hospitalName, 3, 60))
         )
         && request.resource.data.urgency in ['now', 'hour', 'hours', 'day', 'days']
         && request.resource.data.units is int && request.resource.data.units >= 1 && request.resource.data.units <= 10
@@ -99,6 +104,19 @@ service cloud.firestore {
 
       // الحذف للمشرف وحده
       allow delete: if isAdmin();
+
+      // الموقع المباشر للمتبرع في الطريق: يكتبه المتبرع نفسه، ولا يراه إلا صاحب الطلب (والمتبرع والمشرف)
+      match /tracks/{tid} {
+        function treq() { return get(/databases/$(database)/documents/requests/$(rid)).data; }
+        allow read: if signedIn() && (tid == uid() || isAdmin() || treq().ownerUid == uid());
+        allow create, update: if signedIn() && tid == uid()
+          && treq().status == 'open' && uid() in treq().responders
+          && request.resource.data.keys().hasOnly(['lat', 'lng', 'acc', 'at'])
+          && request.resource.data.lat is number && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+          && request.resource.data.lng is number && request.resource.data.lng >= -180 && request.resource.data.lng <= 180
+          && request.resource.data.acc is number && request.resource.data.at is int;
+        allow delete: if signedIn() && (tid == uid() || isAdmin() || treq().ownerUid == uid());
+      }
 
       // أرقام الهواتف: «owner» رقم ولي أمر المريض، و{uid} اسم المتبرع المستجيب ورقمه.
       // رقم ولي الأمر يراه صاحب الطلب ومن أعلن أنه في الطريق فقط،

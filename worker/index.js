@@ -144,7 +144,22 @@ async function fcm(env, token, payload) {
   return r;
 }
 
-const toAll = (env, token, title, body, data) => fcm(env, token, message({ topic: 'all' }, title, body, data));
+// موضوع الإشعارات لكل قضاء — يطابق topicFor في src/data.js
+function topicFor(gov, district) {
+  let h = 0x811c9dc5;
+  const str = `${gov}|${district}`;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return `d${h.toString(16).padStart(8, '0')}`;
+}
+function placeOf(r) {
+  if (r.hospital !== 'other') return { gov: 'الأنبار', district: 'الفلوجة' };
+  return { gov: r.gov || '', district: r.district || r.city || '' };
+}
+// الإشعار العام يذهب إلى أهل قضاء المستشفى فقط
+const toAll = (env, token, title, body, data, r) => {
+  const p = placeOf(r);
+  return fcm(env, token, message({ topic: p.gov && p.district ? topicFor(p.gov, p.district) : 'all' }, title, body, data));
+};
 
 async function toUser(env, token, db, userId, title, body, data) {
   const u = await db.get(token, `users/${userId}`);
@@ -176,7 +191,7 @@ export default {
       const r = await db.get(token, `requests/${requestId}`);
       if (!r) return json({ error: 'no request' }, 404);
       const hosp = r.hospital === 'other'
-        ? `${r.hospitalName || 'مستشفى'} (${[r.city, r.gov].filter(Boolean).join('، ')})`
+        ? `${r.hospitalName || 'مستشفى'} (${[r.district || r.city, r.gov].filter(Boolean).join('، ')})`
         : (HOSPITALS[r.hospital] || 'مستشفى في الفلوجة');
       const data = { requestId, type: r.type || '' };
 
@@ -193,7 +208,7 @@ export default {
         await db.patch(token, `requests/${requestId}`, { notifiedAt: new Date() });
         const units = r.units > 1 ? ` · مطلوب ${r.units} متبرعين` : '';
         const res = await toAll(env, token, `🩸 مطلوب دم ${r.type} — ${URGENCY[r.urgency] || ''}`,
-          `${hosp}${units}. اضغط إن كنت تستطيع التبرع.`, { ...data, kind: 'new' });
+          `${hosp}${units}. اضغط إن كنت تستطيع التبرع.`, { ...data, kind: 'new' }, r);
         return json({ ok: res.ok });
       }
 
@@ -221,7 +236,7 @@ export default {
         if (r.ownerUid !== uid || !['done', 'cancelled'].includes(r.status) || !recent(r.doneAt) || r.doneNotifiedAt) return json({ error: 'rejected' }, 403);
         await db.patch(token, `requests/${requestId}`, { doneNotifiedAt: new Date() });
         if (r.status === 'done') {
-          await toAll(env, token, `💚 تم توفير دم ${r.type}`, `طلب ${hosp} لم يعد بحاجة إلى متبرعين. جزاكم الله خيرًا.`, { ...data, kind: 'done' });
+          await toAll(env, token, `💚 تم توفير دم ${r.type}`, `طلب ${hosp} لم يعد بحاجة إلى متبرعين. جزاكم الله خيرًا.`, { ...data, kind: 'done' }, r);
         }
         // إبلاغ المتبرعين الذين كانوا في الطريق
         const ids = Object.keys(r.responders || {}).slice(0, 15);

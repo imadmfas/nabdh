@@ -1,6 +1,6 @@
 {
   "name": "nabdh-fallujah",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "description": "نبض الفلوجة — تبرع بالدم وطلبه في مستشفيات الفلوجة",
   "scripts": {
@@ -11,7 +11,8 @@
     "@capacitor-firebase/messaging": "8.6.0",
     "@capacitor/android": "8.3.7",
     "@capacitor/core": "8.3.7",
-    "firebase": "12.19.0"
+    "firebase": "12.19.0",
+    "leaflet": "^1.9.4"
   },
   "devDependencies": {
     "@capacitor/cli": "8.3.7",

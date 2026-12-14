@@ -313,3 +313,41 @@ select.input { appearance: none; -webkit-appearance: none; background-image: lin
 .admin-del { margin-top: 10px; width: 100%; border: 1.5px dashed #f0b9c1; background: #fff6f7; color: var(--red); border-radius: 12px; padding: 8px; font-family: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; }
 .admin-x { border: 0; background: #fff0f2; border-radius: 10px; width: 34px; height: 34px; cursor: pointer; flex: none; }
 .admin-box { background: #fff; border-radius: 18px; padding: 14px; margin-top: 18px; box-shadow: inset 0 0 0 1.5px #f0d6da; }
+
+/* مكان السكن والتعليمات */
+.top-row { margin-bottom: 4px; }
+.top-row .users-chip { margin-bottom: 0; }
+.info-btn { width: 38px; height: 38px; font-size: 18px; }
+.home-chip { margin-top: 8px; border: 1px solid rgba(255,255,255,.25); background: rgba(255,255,255,.14); color: #fff; border-radius: 30px; padding: 6px 12px; font-family: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; display: inline-flex; gap: 8px; align-items: center; }
+.home-chip span { opacity: .7; font-weight: 500; font-size: 12px; }
+.place-card { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+.dc-place { opacity: .85; font-size: 13px; margin-top: 2px; }
+.tips h4 { margin: 14px 0 6px; color: var(--red-d); font-size: 16px; }
+.tips ul { margin: 4px 0; padding-inline-start: 20px; }
+.tips li { margin: 4px 0; font-size: 14.5px; }
+.tips p { font-size: 14.5px; }
+.tip-note { background: var(--euph-l); border-radius: 14px; padding: 10px 12px; font-size: 14px; margin: 8px 0; }
+select.input:disabled { opacity: .55; }
+
+/* أسئلة المتبرع */
+.qs { display: grid; gap: 8px; }
+.q { display: flex; align-items: center; gap: 10px; background: #f8f5f4; border-radius: 14px; padding: 9px 11px; font-size: 14px; }
+.yn { display: flex; gap: 4px; flex: none; }
+.yn button { border: 0; background: #fff; border-radius: 10px; padding: 7px 12px; font-family: inherit; font-weight: 800; font-size: 13.5px; cursor: pointer; box-shadow: inset 0 0 0 1.5px var(--line); color: var(--ink); }
+.yn button.on.yes { background: var(--red); color: #fff; box-shadow: none; }
+.yn button.on.no { background: var(--ok); color: #fff; box-shadow: none; }
+.lbl .link { font-size: 12.5px; margin-inline-start: 6px; }
+
+/* الخريطة والمشاركة */
+.share-on { display: flex; align-items: center; gap: 8px; margin-top: 8px; background: var(--ok-l); color: var(--ok); border-radius: 12px; padding: 8px 10px; font-size: 13px; font-weight: 700; }
+.share-on i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); animation: blink 1.2s infinite; flex: none; }
+.share-on .link { color: var(--ok); font-size: 13px; }
+.map-btn { margin-top: 10px; }
+.live-map { height: 58vh; border-radius: 18px; overflow: hidden; margin-top: 6px; background: #e8e4e1; }
+.map-list { margin-top: 8px; }
+.ml-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.pin { width: 40px; height: 40px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); display: grid; place-items: center; box-shadow: 0 6px 14px rgba(0,0,0,.3); border: 2px solid #fff; }
+.pin span { transform: rotate(45deg); color: #fff; font: 800 11px system-ui, sans-serif; }
+.pin.donor { background: var(--red); }
+.pin.me { background: #2563eb; }
+.pin.me span { font-family: 'Tajawal', sans-serif; font-size: 10px; }
